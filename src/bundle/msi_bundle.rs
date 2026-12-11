@@ -1,5 +1,5 @@
 use super::common;
-use super::settings::Settings;
+use super::settings::{Executable, Settings};
 use super::signing;
 use anyhow::Context;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +38,11 @@ struct ResourceInfo {
     dest_path: PathBuf,
     // The name of this resource file in the filesystem.
     filename: String,
+    // The primary key of this file in the `File` database table.  File names
+    // are not always valid identifiers (they may start with a digit or
+    // contain `-`), so the key is a sanitized copy while `FileName` keeps the
+    // real name.  Cabinet entries are named after this key.
+    file_key: String,
     // The size of this resource file, in bytes.
     size: u64,
     // The database key for the Component that this resource is part of.
@@ -64,6 +69,18 @@ struct CabinetInfo {
     resources: Vec<ResourceInfo>,
 }
 
+// Info about a component that exists only to give one bundled executable its
+// own key path.  A shortcut's component must use the executable as its key
+// path, and several executables can share a directory.
+struct ExtraComponentInfo {
+    // The database key for the Component.
+    key: String,
+    // The database key of the directory the component belongs to.
+    directory_key: String,
+    // The file name of the component's key path, as its `File` table key.
+    key_path: String,
+}
+
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     common::print_warning("MSI bundle support is still experimental.")?;
 
@@ -85,23 +102,36 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         .with_context(|| "Failed to collect resource file information")?;
     let directories = collect_directory_info(settings, &mut resources)
         .with_context(|| "Failed to collect resource directory information")?;
+    let bindings = collect_component_bindings(settings, &mut resources, &directories)
+        .with_context(|| "Failed to assign components to executables")?;
+    let gui_executables = settings.gui_executables();
     let cabinets = divide_resources_into_cabinets(resources);
     generate_resource_cabinets(&mut package, &cabinets)
         .with_context(|| "Failed to generate resource cabinets")?;
 
     // Set up installer database tables:
-    create_directory_table(&mut package, &directories)
-        .with_context(|| "Failed to generate Directory table")?;
+    create_directory_table(
+        &mut package,
+        &directories,
+        (!gui_executables.is_empty()).then(|| start_menu_folder_name(settings)),
+    )
+    .with_context(|| "Failed to generate Directory table")?;
     create_feature_table(&mut package, settings)
         .with_context(|| "Failed to generate Feature table")?;
-    create_component_table(&mut package, guid, &directories)
+    create_component_table(&mut package, guid, &directories, &bindings.extras)
         .with_context(|| "Failed to generate Component table")?;
-    create_feature_components_table(&mut package, &directories)
+    create_feature_components_table(&mut package, &directories, &bindings.extras)
         .with_context(|| "Failed to generate FeatureComponents table")?;
     create_media_table(&mut package, &cabinets)
         .with_context(|| "Failed to generate Media table")?;
     create_file_table(&mut package, &cabinets).with_context(|| "Failed to generate File table")?;
-    create_install_execute_sequence_table(&mut package, &cabinets)
+    if !gui_executables.is_empty() {
+        create_shortcut_table(&mut package, settings, &gui_executables, &bindings)
+            .with_context(|| "Failed to generate Shortcut table")?;
+        create_create_folder_table(&mut package, &gui_executables, &bindings)
+            .with_context(|| "Failed to generate CreateFolder table")?;
+    }
+    create_install_execute_sequence_table(&mut package, !gui_executables.is_empty())
         .with_context(|| "Failed to generate InstallExecuteSequence table")?;
     create_install_ui_sequence_table(&mut package, &cabinets)
         .with_context(|| "Failed to generate InstallUISequence table")?;
@@ -125,14 +155,14 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
             msi::Column::build("Data").binary(),
         ],
     )?;
-    let icon_name = format!("{}.ico", settings.binary_name());
+    let icon_name = app_icon_name(settings);
     {
         let stream_name = format!("Icon.{icon_name}");
         let mut stream = package.write_stream(&stream_name)?;
         create_app_icon(&mut stream, settings)?;
     }
     package.insert_rows(
-        msi::Insert::into("Icon").row(vec![msi::Value::Str(icon_name), msi::Value::from("Name")]),
+        msi::Insert::into("Icon").row(vec![msi::Value::Str(icon_name), msi::Value::Binary]),
     )?;
 
     package.flush()?;
@@ -238,17 +268,20 @@ fn create_property_table(
     Ok(())
 }
 
-// Returns a list of `ResourceInfo` structs for the binary executable and all
-// the resource files that should be included in the package.
+// Returns a list of `ResourceInfo` structs for every executable in the
+// bundle and all the resource files that should be included in the package.
 fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>> {
     let mut resources = Vec::<ResourceInfo>::new();
-    resources.push(ResourceInfo {
-        source_path: settings.binary_path().to_path_buf(),
-        dest_path: PathBuf::from(settings.binary_name()),
-        filename: settings.binary_name().to_string(),
-        size: settings.binary_path().metadata()?.len(),
-        component_key: String::new(),
-    });
+    for executable in settings.executables() {
+        resources.push(ResourceInfo {
+            source_path: executable.path().to_path_buf(),
+            dest_path: PathBuf::from(executable.file_name()),
+            filename: executable.file_name().to_string(),
+            file_key: String::new(),
+            size: executable.path().metadata()?.len(),
+            component_key: String::new(),
+        });
+    }
     let root_rsrc_dir = PathBuf::from("Resources");
     for source_path in settings.resource_files() {
         let source_path = source_path?;
@@ -260,12 +293,50 @@ fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>
             source_path,
             dest_path,
             filename,
+            file_key: String::new(),
             size,
             component_key: String::new(),
         };
         resources.push(info);
     }
+    assign_file_keys(&mut resources);
     Ok(resources)
+}
+
+// Gives every resource a unique, identifier-safe `File` table key.
+fn assign_file_keys(resources: &mut [ResourceInfo]) {
+    let mut used = HashSet::new();
+    for resource in resources.iter_mut() {
+        let base = sanitize_file_key(&resource.filename);
+        let mut key = base.clone();
+        let mut suffix = 1;
+        while !used.insert(key.clone()) {
+            suffix += 1;
+            key = format!("{base}_{suffix}");
+        }
+        resource.file_key = key;
+    }
+}
+
+// Sanitizes a file name into an MSI identifier: it must start with a letter
+// or underscore and may only contain letters, digits, underscores and
+// periods, and it may not exceed the 72 character key limit.
+fn sanitize_file_key(file_name: &str) -> String {
+    let mut key: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if key.is_empty() || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        key.insert(0, '_');
+    }
+    key
 }
 
 // Based on the list of all resource files to be bundled, returns a list of
@@ -314,10 +385,117 @@ fn collect_directory_info(
         }
         let directory = dir_map.get_mut(&dir_path).unwrap();
         debug_assert_eq!(directory.key, dir_key);
-        directory.files.push(resource.filename.clone());
+        directory.files.push(resource.file_key.clone());
         resource.component_key = dir_key.to_string();
     }
     Ok(dir_map.into_values().collect())
+}
+
+// Component assignments for the executables that need one of their own:
+// GUI executables, whose shortcuts are tied to the component.
+struct ComponentBindings {
+    // Components created for individual executables.
+    extras: Vec<ExtraComponentInfo>,
+    // The component key of every executable that has one of its own.
+    executables: HashMap<String, String>,
+    // The `File` table key of every executable, by file name.
+    file_keys: HashMap<String, String>,
+}
+
+fn collect_component_bindings(
+    settings: &Settings,
+    resources: &mut [ResourceInfo],
+    directories: &[DirectoryInfo],
+) -> crate::Result<ComponentBindings> {
+    let mut bindings = ComponentBindings {
+        extras: Vec::new(),
+        executables: HashMap::new(),
+        file_keys: HashMap::new(),
+    };
+    for executable in settings.executables() {
+        let file_key = resources
+            .iter()
+            .find(|resource| resource.filename == executable.file_name())
+            .map(|resource| resource.file_key.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Bundled executable `{}` was not found", executable.file_name())
+            })?;
+        bindings
+            .file_keys
+            .insert(executable.file_name().to_string(), file_key);
+    }
+    for executable in settings.executables() {
+        let file_name = executable.file_name();
+        if !executable.is_gui() {
+            continue;
+        }
+        let component =
+            ensure_executable_component(file_name, resources, directories, &mut bindings.extras)?;
+        bindings
+            .executables
+            .insert(file_name.to_string(), component);
+    }
+    Ok(bindings)
+}
+
+// Returns the component key of `file_name`, reusing the executable's
+// directory component when that component already uses the executable as its
+// key path, and creating a dedicated component otherwise.
+fn ensure_executable_component(
+    file_name: &str,
+    resources: &mut [ResourceInfo],
+    directories: &[DirectoryInfo],
+    extras: &mut Vec<ExtraComponentInfo>,
+) -> crate::Result<String> {
+    let resource = resources
+        .iter_mut()
+        .find(|resource| resource.filename == file_name)
+        .ok_or_else(|| anyhow::anyhow!("Bundled executable `{file_name}` was not found"))?;
+    let file_key = resource.file_key.clone();
+    if let Some(existing) = extras.iter().find(|extra| extra.key_path == file_key) {
+        return Ok(existing.key.clone());
+    }
+    // Until a dedicated component is created, `component_key` holds the key
+    // of the executable's directory.
+    let directory_key = resource.component_key.clone();
+    let directory = directories
+        .iter()
+        .find(|directory| directory.key == directory_key)
+        .ok_or_else(|| anyhow::anyhow!("Directory `{directory_key}` was not found"))?;
+    if directory.files.first().map(String::as_str) == Some(file_key.as_str()) {
+        return Ok(directory_key);
+    }
+    let mut component_key = extra_component_id(&file_key, 0);
+    let mut attempt = 0;
+    while directories
+        .iter()
+        .any(|directory| directory.key == component_key)
+        || extras.iter().any(|extra| extra.key == component_key)
+    {
+        attempt += 1;
+        component_key = extra_component_id(&file_key, attempt);
+    }
+    resource.component_key = component_key.clone();
+    extras.push(ExtraComponentInfo {
+        key: component_key.clone(),
+        directory_key,
+        key_path: file_key,
+    });
+    Ok(component_key)
+}
+
+// Generates the database key of the component that gives `file_name` its
+// own key path.
+fn extra_component_id(file_name: &str, attempt: usize) -> String {
+    let sanitized: String = file_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if attempt == 0 {
+        format!("BIN_{sanitized}")
+    } else {
+        format!("BIN_{sanitized}_{attempt}")
+    }
 }
 
 // Divides up the list of resource into some number of cabinets, subject to a
@@ -372,9 +550,10 @@ fn generate_resource_cabinets(
             {
                 let resource = &cabinet_info.resources[resource_index];
                 folder_size += resource.size;
-                folder.add_file(resource.filename.as_str());
-                debug_assert!(!file_map.contains_key(&resource.filename));
-                file_map.insert(resource.filename.clone(), &resource.source_path);
+                // Cabinet entries are named after the `File` table key.
+                folder.add_file(resource.file_key.as_str());
+                debug_assert!(!file_map.contains_key(&resource.file_key));
+                file_map.insert(resource.file_key.clone(), &resource.source_path);
                 resource_index += 1;
             }
         }
@@ -391,10 +570,16 @@ fn generate_resource_cabinets(
     Ok(())
 }
 
+// The name of the directory that holds this product's Start Menu shortcuts.
+const PROGRAM_MENU_DIR: &str = "ProgramMenuDir";
+
 // Creates and populates the `Directory` database table for the package.
+// `start_menu_folder` is the name of the Start Menu subfolder that holds the
+// product's shortcuts, or `None` when the package creates no shortcuts.
 fn create_directory_table(
     package: &mut Package,
     directories: &[DirectoryInfo],
+    start_menu_folder: Option<String>,
 ) -> crate::Result<()> {
     package.create_table(
         "Directory",
@@ -417,21 +602,57 @@ fn create_directory_table(
             msi::Value::Str(directory.name.clone()),
         ]);
     }
-    package.insert_rows(
-        msi::Insert::into("Directory")
+    let mut insert = msi::Insert::into("Directory").row(vec![
+        msi::Value::from("TARGETDIR"),
+        msi::Value::Null,
+        msi::Value::from("SourceDir"),
+    ]).row(vec![
+        msi::Value::from("ProgramFilesFolder"),
+        msi::Value::from("TARGETDIR"),
+        msi::Value::from("."),
+    ]);
+    if let Some(folder) = start_menu_folder {
+        // The standard directories the shortcuts are created in, plus the
+        // per-product Start Menu subfolder.
+        insert = insert
             .row(vec![
-                msi::Value::from("TARGETDIR"),
-                msi::Value::Null,
-                msi::Value::from("SourceDir"),
-            ])
-            .row(vec![
-                msi::Value::from("ProgramFilesFolder"),
+                msi::Value::from("ProgramMenuFolder"),
                 msi::Value::from("TARGETDIR"),
                 msi::Value::from("."),
             ])
-            .rows(rows),
-    )?;
+            .row(vec![
+                msi::Value::from("DesktopFolder"),
+                msi::Value::from("TARGETDIR"),
+                msi::Value::from("."),
+            ])
+            .row(vec![
+                msi::Value::from(PROGRAM_MENU_DIR),
+                msi::Value::from("ProgramMenuFolder"),
+                msi::Value::Str(folder),
+            ]);
+    }
+    package.insert_rows(insert.rows(rows))?;
     Ok(())
+}
+
+// The Start Menu subfolder that receives this product's shortcuts.  Directory
+// names must not contain the `|` short|long separator or characters that are
+// invalid in file names.
+fn start_menu_folder_name(settings: &Settings) -> String {
+    settings
+        .bundle_name()
+        .chars()
+        .map(|c| match c {
+            '|' | ':' | '*' | '?' | '"' | '<' | '>' | '/' | '\\' => '_',
+            c => c,
+        })
+        .collect()
+}
+
+// The name of the application icon in the `Icon` database table.  Icon names
+// are identifiers, so they are sanitized like file keys.
+fn app_icon_name(settings: &Settings) -> String {
+    sanitize_file_key(&format!("{}.ico", settings.binary_name()))
 }
 
 // Creates and populates the `Feature` database table for the package.  The
@@ -480,6 +701,7 @@ fn create_component_table(
     package: &mut Package,
     package_guid: Uuid,
     directories: &[DirectoryInfo],
+    extra_components: &[ExtraComponentInfo],
 ) -> crate::Result<()> {
     package.create_table(
         "Component",
@@ -516,6 +738,17 @@ fn create_component_table(
             ]);
         }
     }
+    for extra in extra_components.iter() {
+        let uuid = Uuid::new_v5(&package_guid, extra.key.as_bytes());
+        rows.push(vec![
+            msi::Value::Str(extra.key.clone()),
+            msi::Value::from(uuid),
+            msi::Value::Str(extra.directory_key.clone()),
+            msi::Value::Int(0),
+            msi::Value::Null,
+            msi::Value::Str(extra.key_path.clone()),
+        ]);
+    }
     package.insert_rows(msi::Insert::into("Component").rows(rows))?;
     Ok(())
 }
@@ -525,6 +758,7 @@ fn create_component_table(
 fn create_feature_components_table(
     package: &mut Package,
     directories: &[DirectoryInfo],
+    extra_components: &[ExtraComponentInfo],
 ) -> crate::Result<()> {
     package.create_table(
         "FeatureComponents",
@@ -547,6 +781,12 @@ fn create_feature_components_table(
                 msi::Value::Str(directory.key.clone()),
             ]);
         }
+    }
+    for extra in extra_components.iter() {
+        rows.push(vec![
+            msi::Value::from(MAIN_FEATURE_NAME),
+            msi::Value::Str(extra.key.clone()),
+        ]);
     }
     package.insert_rows(msi::Insert::into("FeatureComponents").rows(rows))?;
     Ok(())
@@ -629,7 +869,7 @@ fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::
     for cabinet in cabinets.iter() {
         for resource in cabinet.resources.iter() {
             rows.push(vec![
-                msi::Value::Str(resource.filename.clone()),
+                msi::Value::Str(resource.file_key.clone()),
                 msi::Value::Str(resource.component_key.clone()),
                 msi::Value::Str(resource.filename.clone()),
                 msi::Value::Int(resource.size as i32),
@@ -645,9 +885,170 @@ fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::
     Ok(())
 }
 
+
+// Creates and populates the `Shortcut` database table, with a Start Menu and
+// a Desktop shortcut for every GUI executable.
+fn create_shortcut_table(
+    package: &mut Package,
+    settings: &Settings,
+    gui_executables: &[&Executable],
+    bindings: &ComponentBindings,
+) -> crate::Result<()> {
+    package.create_table(
+        "Shortcut",
+        vec![
+            msi::Column::build("Shortcut").primary_key().id_string(72),
+            msi::Column::build("Directory_")
+                .foreign_key("Directory", 1)
+                .id_string(72),
+            msi::Column::build("Name")
+                .category(msi::Category::Filename)
+                .string(255),
+            msi::Column::build("Component_")
+                .foreign_key("Component", 1)
+                .id_string(72),
+            msi::Column::build("Target")
+                .category(msi::Category::Shortcut)
+                .string(255),
+            msi::Column::build("Arguments")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("Description").nullable().text_string(255),
+            msi::Column::build("Hotkey").nullable().int16(),
+            msi::Column::build("Icon_")
+                .nullable()
+                .foreign_key("Icon", 1)
+                .id_string(72),
+            msi::Column::build("IconIndex").nullable().int16(),
+            msi::Column::build("ShowCmd").nullable().int16(),
+            msi::Column::build("WkDir")
+                .nullable()
+                .foreign_key("Directory", 1)
+                .id_string(72),
+            msi::Column::build("DisplayResourceDLL")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("DisplayResourceId").nullable().int16(),
+            msi::Column::build("DescriptionResourceDLL")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("DescriptionResourceId").nullable().int16(),
+        ],
+    )?;
+    let icon_name = app_icon_name(settings);
+    let mut rows = Vec::new();
+    for (index, executable) in gui_executables.iter().enumerate() {
+        let component = bindings
+            .executables
+            .get(executable.file_name())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Executable `{}` has no component", executable.name())
+            })?
+            .clone();
+        let file_key = bindings
+            .file_keys
+            .get(executable.file_name())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Executable `{}` has no file key", executable.name())
+            })?
+            .clone();
+        let display_name = executable
+            .display_name()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| executable.name());
+        let name = shortcut_file_name(display_name, executable.file_name());
+        let target = format!("[#{file_key}]");
+        let description = executable
+            .description()
+            .filter(|description| !description.is_empty());
+        for (suffix, directory) in [("Menu", PROGRAM_MENU_DIR), ("Desktop", "DesktopFolder")] {
+            rows.push(vec![
+                msi::Value::Str(format!("SHT{index}_{suffix}")),
+                msi::Value::Str(directory.to_string()),
+                msi::Value::Str(name.clone()),
+                msi::Value::Str(component.clone()),
+                msi::Value::Str(target.clone()),
+                msi::Value::Null, // Arguments
+                optional_string(description),
+                msi::Value::Null, // Hotkey
+                msi::Value::Str(icon_name.clone()),
+                msi::Value::Int(0),    // IconIndex
+                msi::Value::Null,      // ShowCmd
+                msi::Value::Str("INSTALLDIR".to_string()), // WkDir
+                msi::Value::Null,      // DisplayResourceDLL
+                msi::Value::Null,      // DisplayResourceId
+                msi::Value::Null,      // DescriptionResourceDLL
+                msi::Value::Null,      // DescriptionResourceId
+            ]);
+        }
+    }
+    package.insert_rows(msi::Insert::into("Shortcut").rows(rows))?;
+    Ok(())
+}
+
+// Creates and populates the `CreateFolder` database table, which links the
+// Start Menu folder to a component so that the installer creates it on
+// install and removes it, when empty, on uninstall.
+fn create_create_folder_table(
+    package: &mut Package,
+    gui_executables: &[&Executable],
+    bindings: &ComponentBindings,
+) -> crate::Result<()> {
+    let Some(entry) = gui_executables.first() else {
+        return Ok(());
+    };
+    let Some(component) = bindings.executables.get(entry.file_name()) else {
+        return Ok(());
+    };
+    package.create_table(
+        "CreateFolder",
+        vec![
+            msi::Column::build("CreateFolder")
+                .primary_key()
+                .foreign_key("Directory", 1)
+                .id_string(72),
+            msi::Column::build("Component_")
+                .foreign_key("Component", 1)
+                .id_string(72),
+        ],
+    )?;
+    package.insert_rows(msi::Insert::into("CreateFolder").row(vec![
+        msi::Value::from(PROGRAM_MENU_DIR),
+        msi::Value::Str(component.clone()),
+    ]))?;
+    Ok(())
+}
+
+// A nullable string column value.
+fn optional_string(value: Option<&str>) -> msi::Value {
+    match value {
+        Some(value) => msi::Value::Str(value.to_string()),
+        None => msi::Value::Null,
+    }
+}
+
+// Strips the characters that are invalid in file names from a shortcut name.
+// The installer appends the `.lnk` extension itself.
+fn shortcut_file_name(display_name: &str, fallback: &str) -> String {
+    let sanitized: String = display_name
+        .chars()
+        .map(|c| match c {
+            '\\' | '?' | '|' | '>' | ':' | '/' | '*' | '"' | '<' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn create_install_execute_sequence_table(
     package: &mut Package,
-    _cabinets: &[CabinetInfo],
+    has_shortcuts: bool,
 ) -> crate::Result<()> {
     package.create_table(
         "InstallExecuteSequence",
@@ -664,7 +1065,7 @@ fn create_install_execute_sequence_table(
         ],
     )?;
     let mut rows = Vec::new();
-    let actions: [(&str, &str, i32); 24] = [
+    let mut actions: Vec<(&str, &str, i32)> = vec![
         //("LaunchConditions", "", 100), // Requires a LaunchCondition table
         //("FindRelatedProducts", "", 200), // Requires an Upgrade table
         //("AppSearch", "", 400), // Requires a Signature table
@@ -682,8 +1083,6 @@ fn create_install_execute_sequence_table(
         ("ProcessComponents", "", 1600),
         ("UnpublishComponents", "", 1700),
         ("UnpublishFeatures", "", 1800),
-        //("StopServices", "VersionNT", 1900), // Requires a ServiceControl table
-        //("DeleteServices", "VersionNT", 2000), // Requires a ServiceControl table
         ("UnregisterComPlus", "", 2100),
         //("SelfUnregModules", "", 2200), // Requires a SelfReg table
         //("UnregisterTypeLibraries", "", 2300), // Requires a TypeLib table
@@ -695,7 +1094,6 @@ fn create_install_execute_sequence_table(
         //("UnregisterProgIdInfo", "", 2900), // Requires ProgId, Extension or Class table
         //("UnregisterMIMEInfo", "", 3000), // Requires a MIME table
         //("RemoveIniValues", "", 3100), // Requires an IniFile table
-        //("RemoveShortcuts", "", 3200), // Requires a Shortcut table
         //("RemoveEnvironmentStrings", "", 3300), // Requires an Environment table
         //("RemoveDuplicateFiles", "", 3400), // Requires a DuplicateFile table
         ("RemoveFiles", "", 3500),
@@ -706,7 +1104,6 @@ fn create_install_execute_sequence_table(
         //("PatchFiles", "", 4090), // Requires a Patch table
         //("DuplicateFiles", "", 4210), // Requires a DuplicateFile table
         //("BindImage", "", 4300), // Requires a BindImage table
-        //("CreateShortcuts", "", 4500), // Requires a Shortcut table
         //("RegisterClassInfo", "", 4600), // Requires a Class table
         //("RegisterExtensionInfo", "", 4700), // Requires an Extension table
         //("RegisterProgIdInfo", "", 4800), // Requires a ProgId table
@@ -719,8 +1116,6 @@ fn create_install_execute_sequence_table(
         //("RegisterTypeLibraries", "", 5500), // Requires a TypeLib table
         //("SelfRegModules", "", 5600), // Requires a SelfReg table
         ("RegisterComPlus", "", 5700),
-        //("InstallServices", "VersionNT", 5800), // Requires a ServiceInstall table
-        //("StartServices", "VersionNT", 5900), // Requires a SelfReg ServiceControl
         ("RegisterUser", "", 6000),
         ("RegisterProduct", "", 6100),
         ("PublishComponents", "", 6200),
@@ -729,6 +1124,11 @@ fn create_install_execute_sequence_table(
         ("InstallFinalize", "", 6600),
         //("RemoveExistingProducts", "", 6700), // Requires an Upgrade table
     ];
+    // These standard actions only run when the table they process exists.
+    if has_shortcuts {
+        actions.push(("RemoveShortcuts", "", 3200));
+        actions.push(("CreateShortcuts", "", 4500));
+    }
     for action in actions {
         rows.push(vec![
             msi::Value::Str(action.0.to_string()),
@@ -1163,4 +1563,141 @@ fn create_app_icon<W: Write>(writer: &mut W, settings: &Settings) -> crate::Resu
     // TODO: convert svg to appropriate format?
     // TODO: Convert from other formats.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cli;
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    /// Settings for the `multi-bin` fixture, with the dummy executables that
+    /// `CARGO_BUNDLE_SKIP_BUILD` expects already in place.
+    fn fixture_settings(format: &str) -> Settings {
+        let cli = Cli::try_parse_from(["cargo-bundle", "--format", format]).unwrap();
+        let current_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi-bin");
+        let settings = Settings::new(current_dir, &cli).unwrap();
+        for executable in settings.executables() {
+            if !executable.path().exists() {
+                if let Some(parent) = executable.path().parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(executable.path(), b"dummy binary content").unwrap();
+            }
+        }
+        settings
+    }
+
+    /// One column of a table, rendered as strings.
+    fn column(package: &mut Package, table: &str, index: usize) -> Vec<String> {
+        package
+            .select_rows(msi::Select::table(table))
+            .unwrap()
+            .map(|row| match &row[index] {
+                msi::Value::Str(value) => value.clone(),
+                msi::Value::Int(value) => value.to_string(),
+                msi::Value::Null => String::new(),
+                msi::Value::Binary => String::new(),
+            })
+            .collect()
+    }
+
+    fn cell(row: &msi::Row, index: usize) -> String {
+        match &row[index] {
+            msi::Value::Str(value) => value.clone(),
+            msi::Value::Int(value) => value.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn int_cell(row: &msi::Row, index: usize) -> i32 {
+        match &row[index] {
+            msi::Value::Int(value) => *value,
+            other => panic!("expected an integer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn msi_installs_executables_and_gui_shortcuts() {
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let msi_path = paths.first().expect("expected an MSI bundle");
+        let mut package = msi::open(msi_path).unwrap();
+
+        // Every entry of `bins` is installed: the `File` table keeps the
+        // real name in `FileName` and an identifier-safe key in `File`.
+        let file_keys = column(&mut package, "File", 0);
+        let file_names = column(&mut package, "File", 2);
+        for name in ["multibin.exe", "multibin-tool.exe", "multibin-helper.exe"] {
+            assert!(
+                file_names.iter().any(|file| file == name),
+                "{name} missing from the File table: {file_names:?}"
+            );
+        }
+        for key in &file_keys {
+            assert!(
+                !key.contains('-'),
+                "file keys must be valid identifiers: {file_keys:?}"
+            );
+        }
+
+        // Both GUI executables get a Start Menu and a Desktop shortcut, and
+        // the installer appends the `.lnk` extension itself.
+        let shortcut_names = column(&mut package, "Shortcut", 2);
+        assert_eq!(
+            shortcut_names.len(),
+            4,
+            "expected two shortcuts per GUI executable: {shortcut_names:?}"
+        );
+        for name in &shortcut_names {
+            assert!(
+                !name.ends_with(".lnk"),
+                "the Shortcut table must not contain the .lnk extension: {name}"
+            );
+        }
+        let shortcut_dirs = column(&mut package, "Shortcut", 1);
+        assert_eq!(
+            shortcut_dirs.iter().filter(|dir| *dir == "ProgramMenuDir").count(),
+            2
+        );
+        assert_eq!(
+            shortcut_dirs
+                .iter()
+                .filter(|dir| *dir == "DesktopFolder")
+                .count(),
+            2
+        );
+        let shortcut_targets = column(&mut package, "Shortcut", 4);
+        assert!(shortcut_targets.iter().any(|target| target == "[#multibin.exe]"));
+        assert!(
+            shortcut_targets
+                .iter()
+                .any(|target| target == "[#multibin_tool.exe]")
+        );
+        // The non-GUI executable gets no shortcut of its own.
+        assert!(!shortcut_targets.iter().any(|target| target.contains("helper")));
+
+        // The Start Menu subfolder is created and removed again.
+        let directories = column(&mut package, "Directory", 0);
+        for dir in ["ProgramMenuFolder", "DesktopFolder", "ProgramMenuDir"] {
+            assert!(
+                directories.iter().any(|entry| entry == dir),
+                "{dir} missing from the Directory table"
+            );
+        }
+        let created = column(&mut package, "CreateFolder", 0);
+        assert!(created.iter().any(|entry| entry == "ProgramMenuDir"));
+
+        // The standard actions that create and remove shortcuts are
+        // sequenced.
+        let actions = column(&mut package, "InstallExecuteSequence", 0);
+        for action in ["RemoveShortcuts", "CreateShortcuts"] {
+            assert!(
+                actions.iter().any(|entry| entry == action),
+                "{action} missing from the InstallExecuteSequence table"
+            );
+        }
+    }
 }

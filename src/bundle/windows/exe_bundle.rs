@@ -65,8 +65,11 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         .with_context(|| format!("Failed to create output directory {base_dir:?}"))?;
 
     let output_exe = base_dir.join(&exe_name);
-    fs::copy(settings.binary_path(), &output_exe)
-        .with_context(|| format!("Failed to copy executable to {output_exe:?}"))?;
+    for executable in settings.executables() {
+        let output = base_dir.join(windows_executable_name(executable.file_name()));
+        fs::copy(executable.path(), &output)
+            .with_context(|| format!("Failed to copy executable {:?} to {output:?}", executable.path()))?;
+    }
 
     let svg_icon_path = settings
         .icon_files()

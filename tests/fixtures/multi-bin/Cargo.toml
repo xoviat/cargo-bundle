@@ -1,0 +1,35 @@
+[package]
+name = "multibin"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture package with several executables"
+
+# Detach from the repository's workspace so `cargo metadata` can run on this
+# manifest on its own.
+[workspace]
+
+[[bin]]
+name = "multibin"
+path = "src/bin/main.rs"
+
+[[bin]]
+name = "multibin-tool"
+path = "src/bin/tool.rs"
+
+[[bin]]
+name = "multibin-helper"
+path = "src/bin/helper.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.multibin"
+name = "MultiBin"
+short_description = "A fixture with several executables"
+bins = ["multibin", "multibin-tool", "multibin-helper"]
+
+# `multibin` (the main executable) is a GUI application by default.
+[package.metadata.bundle.bin.multibin-tool]
+gui = true
+name = "MultiBin Tool"
+short_description = "The MultiBin tool"
+
+# `multibin-helper` ships without an entry point of its own.

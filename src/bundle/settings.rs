@@ -99,6 +99,19 @@ impl PackageType {
             "apk", "deb", "ios", "ipa", "msi", "wxsmsi", "osx", "dmg", "rpm", "appimage", "exe",
         ]
     }
+
+    /// Whether this format can carry an entry point for each of several GUI
+    /// applications (`.desktop` files, Start Menu and Desktop shortcuts).
+    ///
+    /// Formats that build a single application container (`.app`, AppImage,
+    /// iOS and Android bundles) or a bare executable have exactly one entry
+    /// point and return `false`.
+    pub const fn supports_multiple_gui_apps(&self) -> bool {
+        matches!(
+            self,
+            PackageType::Deb | PackageType::WindowsMsi | PackageType::WxsMsi
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +230,17 @@ struct BundleSettings {
     /// Android-only packaging configuration.
     #[serde(default)]
     android: AndroidSettings,
+    /// The executables shipped in this bundle.  The main executable is
+    /// always part of the bundle; the remaining entries are shipped next to
+    /// it.  When `--bin` is not given, the first entry is the main
+    /// executable.
+    bins: Option<Vec<String>>,
+    /// Whether an executable is a GUI application that gets its own entry
+    /// point (a `.desktop` file, Start Menu and Desktop shortcuts).  Only
+    /// honoured in a `[package.metadata.bundle.bin.<name>]` table, where it
+    /// marks that binary.  Defaults to `true` for the main executable and
+    /// `false` for the other executables in `bins`.
+    gui: Option<bool>,
     /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
     /// The bundle is left unsigned when this is not configured.
     apple_signing_p12: Option<PathBuf>,
@@ -258,7 +282,83 @@ pub struct Settings {
     /// than one target triple was requested; empty otherwise.
     universal_input_binary_paths: Vec<PathBuf>,
     binary_name: String,
+    /// The executables shipped in this bundle, main executable first.
+    executables: Vec<Executable>,
     bundle_settings: BundleSettings,
+}
+
+/// An executable shipped in a bundle.
+#[derive(Clone, Debug)]
+pub struct Executable {
+    /// The `[[bin]]` target name, without an extension.
+    name: String,
+    /// The file name of the built executable, including `.exe` for Windows
+    /// package types.
+    file_name: String,
+    /// Where the built executable lives (after universal binary merging).
+    path: PathBuf,
+    /// Per-target inputs that `lipo` combines into `path` when several
+    /// target triples were requested; empty otherwise.
+    universal_input_paths: Vec<PathBuf>,
+    /// Whether this executable gets its own application entry point.
+    gui: bool,
+    /// Application name from `[package.metadata.bundle.bin.<name>]`.
+    display_name: Option<String>,
+    /// Short description from `[package.metadata.bundle.bin.<name>]`.
+    description: Option<String>,
+    /// Category from `[package.metadata.bundle.bin.<name>]`.
+    category: Option<AppCategory>,
+    /// Icons from `[package.metadata.bundle.bin.<name>]`.
+    icon: Option<Vec<String>>,
+}
+
+impl Executable {
+    /// The `[[bin]]` target name, without an extension.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The file name of the built executable, including `.exe` for Windows
+    /// package types.
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    /// Where the built executable lives.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The per-target binaries that must be combined with `lipo` into
+    /// `path`; empty unless more than one target was requested.
+    pub fn universal_input_paths(&self) -> &[PathBuf] {
+        &self.universal_input_paths
+    }
+
+    /// Whether this executable gets its own application entry point.
+    pub fn is_gui(&self) -> bool {
+        self.gui
+    }
+
+    /// The application name shown for this executable, if configured.
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+
+    /// The short description of this executable, if configured.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// The application category of this executable, if configured.
+    pub fn category(&self) -> Option<AppCategory> {
+        self.category
+    }
+
+    /// The icon globs of this executable, if it configures its own.
+    pub fn icon(&self) -> Option<&[String]> {
+        self.icon.as_deref()
+    }
 }
 
 /// Try to load `Cargo.toml` file in the specified directory
@@ -272,13 +372,6 @@ fn load_metadata(dir: &Path) -> crate::Result<Metadata> {
 impl Settings {
     pub fn new(current_dir: PathBuf, cli: &crate::Cli) -> crate::Result<Self> {
         let package_type = cli.format;
-        let build_artifact = if let Some(bin) = cli.bin.as_ref() {
-            BuildArtifact::Bin(bin.to_string())
-        } else if let Some(example) = cli.example.as_ref() {
-            BuildArtifact::Example(example.to_string())
-        } else {
-            BuildArtifact::Main
-        };
         let profile = if cli.release {
             "release".to_string()
         } else if let Some(profile) = cli.profile.as_ref() {
@@ -300,6 +393,22 @@ impl Settings {
         let cargo_settings = load_metadata(&current_dir)?;
         let package = Settings::find_bundle_package(cli.package.as_deref(), &cargo_settings)?;
         let bundle_settings = Settings::bundle_settings_of_package(package)?;
+        // `bins` and `--bin` (which may be repeated) decide which executables
+        // ship in the bundle.  The main executable is the first `--bin`
+        // entry, else the first `bins` entry, else the package's default
+        // `[[bin]]` target.
+        let main_bundle_settings = bundle_settings.clone();
+        let manifest_bins = main_bundle_settings.bins.clone().unwrap_or_default();
+        let entry_from_bins = cli.bin.is_empty() && cli.example.is_none() && !manifest_bins.is_empty();
+        let build_artifact = if let Some(bin) = cli.bin.first() {
+            BuildArtifact::Bin(bin.clone())
+        } else if let Some(example) = cli.example.as_deref() {
+            BuildArtifact::Example(example.to_string())
+        } else if let Some(first) = manifest_bins.first() {
+            BuildArtifact::Bin(first.clone())
+        } else {
+            BuildArtifact::Main
+        };
         let workspace_dir = Settings::get_workspace_dir(current_dir.clone());
         // With multiple targets the per-target binaries are combined into a
         // universal binary living under its own `universal` directory.
@@ -323,11 +432,21 @@ impl Settings {
                 }
             }
             BuildArtifact::Bin(name) => (
-                bundle_settings_from_table(&bundle_settings.bin, "bin", name)?,
+                match main_bundle_settings
+                    .bin
+                    .as_ref()
+                    .and_then(|bins| bins.get(name))
+                {
+                    Some(settings) => settings.clone(),
+                    // A binary chosen from `bins` falls back to the package's
+                    // main settings table without warning.
+                    None if entry_from_bins => main_bundle_settings.clone(),
+                    None => bundle_settings_from_table(&main_bundle_settings.bin, "bin", name)?,
+                },
                 name.clone(),
             ),
             BuildArtifact::Example(name) => (
-                bundle_settings_from_table(&bundle_settings.example, "example", name)?,
+                bundle_settings_from_table(&main_bundle_settings.example, "example", name)?,
                 name.clone(),
             ),
         };
@@ -371,6 +490,103 @@ impl Settings {
         } else {
             Vec::new()
         };
+        // Every executable shipped in the bundle: the main executable first,
+        // then the remaining `bins` and `--bin` entries.  Non-main executables
+        // are built into the plain target directory (examples get their own
+        // subdirectory) and are combined with `lipo` when several target
+        // triples were requested.
+        let bin_dir = Settings::get_target_dir(
+            &workspace_dir,
+            target_dir_name,
+            &profile,
+            &BuildArtifact::Main,
+        );
+        let mut executable_names = vec![match &build_artifact {
+            BuildArtifact::Bin(name) | BuildArtifact::Example(name) => name.clone(),
+            BuildArtifact::Main => binary_name
+                .strip_suffix(binary_extension)
+                .unwrap_or(&binary_name)
+                .to_string(),
+        }];
+        for name in manifest_bins.iter().chain(cli.bin.iter()) {
+            if !executable_names.contains(name) {
+                executable_names.push(name.clone());
+            }
+        }
+        let mut executables = Vec::<Executable>::with_capacity(executable_names.len());
+        for (index, name) in executable_names.into_iter().enumerate() {
+            let file_name = format!("{name}{binary_extension}");
+            let (path, universal_input_paths) = if index == 0 {
+                (binary_path.clone(), universal_input_binary_paths.clone())
+            } else {
+                let inputs = if !prebuilt_binary && targets.len() > 1 {
+                    targets
+                        .iter()
+                        .map(|(triple, _)| {
+                            Settings::get_target_dir(
+                                &workspace_dir,
+                                Some(triple),
+                                &profile,
+                                &BuildArtifact::Main,
+                            )
+                            .join(&file_name)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (bin_dir.join(&file_name), inputs)
+            };
+            // The main executable takes its metadata from the selected bundle
+            // settings; the others from their `[bin.<name>]` table.
+            let per_bin = if index == 0 {
+                None
+            } else {
+                main_bundle_settings
+                    .bin
+                    .as_ref()
+                    .and_then(|bins| bins.get(&name))
+            };
+            let (gui, display_name, description, category, icon) = if index == 0 {
+                (
+                    bundle_settings.gui.unwrap_or(true),
+                    Some(
+                        bundle_settings
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| package.name.to_string()),
+                    ),
+                    Some(
+                        bundle_settings
+                            .short_description
+                            .clone()
+                            .or_else(|| package.description.clone())
+                            .unwrap_or_default(),
+                    ),
+                    bundle_settings.category,
+                    bundle_settings.icon.clone(),
+                )
+            } else {
+                (
+                    per_bin.and_then(|settings| settings.gui).unwrap_or(false),
+                    per_bin.and_then(|settings| settings.name.clone()),
+                    per_bin.and_then(|settings| settings.short_description.clone()),
+                    per_bin.and_then(|settings| settings.category),
+                    per_bin.and_then(|settings| settings.icon.clone()),
+                )
+            };
+            executables.push(Executable {
+                name,
+                file_name,
+                path,
+                universal_input_paths,
+                gui,
+                display_name,
+                description,
+                category,
+                icon,
+            });
+        }
         Ok(Settings {
             package: package.clone(),
             package_type,
@@ -385,6 +601,7 @@ impl Settings {
             binary_path,
             universal_input_binary_paths,
             binary_name,
+            executables,
             bundle_settings,
         })
     }
@@ -553,6 +770,20 @@ impl Settings {
         &self.universal_input_binary_paths
     }
 
+    /// The executables shipped in this bundle, main executable first.
+    pub fn executables(&self) -> &[Executable] {
+        &self.executables
+    }
+
+    /// The executables that get their own application entry point (a
+    /// `.desktop` file, Start Menu and Desktop shortcuts).
+    pub fn gui_executables(&self) -> Vec<&Executable> {
+        self.executables
+            .iter()
+            .filter(|executable| executable.is_gui())
+            .collect()
+    }
+
     pub fn features(&self) -> Option<&str> {
         match self.features {
             Some(ref features) => Some(features.as_str()),
@@ -604,6 +835,15 @@ impl Settings {
         match self.bundle_settings.icon {
             Some(ref paths) => ResourcePaths::new(paths.as_slice(), false),
             None => ResourcePaths::new(&[], false),
+        }
+    }
+
+    /// Returns an iterator over the icon files of `executable`, falling back
+    /// to the bundle's own icons when it configures none.
+    pub fn icon_files_for<'a>(&'a self, executable: &'a Executable) -> ResourcePaths<'a> {
+        match executable.icon() {
+            Some(paths) => ResourcePaths::new(paths, false),
+            None => self.icon_files(),
         }
     }
 
@@ -1241,5 +1481,40 @@ mod tests {
             action.name_localized.as_ref().unwrap()["fr"],
             "Nouvelle fenetre"
         );
+    }
+
+    #[test]
+    fn parse_bins_and_gui_flags() {
+        let toml_str = r#"
+            identifier = "com.example.multibin"
+            bins = ["multibin", "multibin-tool", "multibin-helper"]
+
+            [bin.multibin-tool]
+            gui = true
+            name = "MultiBin Tool"
+            short_description = "The MultiBin tool"
+        "#;
+        let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            bundle.bins,
+            Some(vec![
+                "multibin".to_string(),
+                "multibin-tool".to_string(),
+                "multibin-helper".to_string(),
+            ])
+        );
+        // The main executable is a GUI application unless it says otherwise.
+        assert_eq!(bundle.gui, None);
+
+        let bins = bundle.bin.as_ref().unwrap();
+        let tool = bins.get("multibin-tool").unwrap();
+        assert_eq!(tool.gui, Some(true));
+        assert_eq!(tool.name.as_deref(), Some("MultiBin Tool"));
+        assert_eq!(
+            tool.short_description.as_deref(),
+            Some("The MultiBin tool")
+        );
+        // Binaries without their own table are shipped without an entry point.
+        assert!(!bins.contains_key("multibin-helper"));
     }
 }

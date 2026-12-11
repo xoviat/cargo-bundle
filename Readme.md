@@ -49,7 +49,8 @@ bundle; the input binary is not modified.
 
 ## Flags
   ```plaintext
-  -b, --bin <NAME>           Bundle the specified binary
+  -b, --bin <NAME>           Bundle the specified binary; may be repeated, the
+                             first entry is the main executable
   -e, --example <NAME>       Bundle the specified example
   -f, --format <FORMAT>      Which bundle format to produce [possible values: deb, ios, msi, wxsmsi, osx, rpm, appimage]
   -r, --release              Build a bundle from a target built in release mode
@@ -113,6 +114,10 @@ These settings apply to bundles for all (or most) OSes.
  * `short_description`: [OPTIONAL] A short, one-line description of the application. If this is not present, then it
                         will use the `description` value from your `Cargo.toml` file.
  * `long_description`: [OPTIONAL] A longer, multi-line description of the application.
+ * `bins`: [OPTIONAL] The executables that ship in the bundle.  The main executable is
+           always included; the remaining entries are copied next to it.  When `--bin` is
+           not given, the first entry is the main executable.  See
+           [Multiple executables and GUI applications](#multiple-executables-and-gui-applications).
 
 note: `description` is also **required** in the `[package]` section.
 
@@ -222,6 +227,41 @@ These settings are used only when bundling `deb` packages.
 * `deb_depends`: A list of strings indicating other packages (e.g. shared
   libraries) that this package depends on to be installed.  If present, this
   forms the `Depends:` field of the `deb` package control file.
+
+### Multiple executables and GUI applications
+
+`bins` lists every executable that ships in the bundle.  They are copied next to each other
+(`/usr/bin`, `Contents/MacOS/`, the MSI install folder, …).  `--bin` may be repeated for the
+same effect on the command line: the first `--bin` entry, else the first `bins` entry, else
+the package's default `[[bin]]` target is the main executable.
+
+```toml
+[package.metadata.bundle]
+bins = ["acme", "acme-cli"]
+```
+
+An executable becomes a GUI application — it gets its own entry point, that is its own
+`.desktop` file on Linux and its own Start Menu and Desktop shortcuts on Windows — by
+setting `gui = true` in its `[package.metadata.bundle.bin.<name>]` table:
+
+```toml
+[package.metadata.bundle.bin.acme]
+gui = true            # defaults to true for the main executable
+name = "Acme"
+icon = ["icons/acme.png"]
+short_description = "The Acme application"
+
+[package.metadata.bundle.bin.acme-cli]
+# no `gui`: shipped as a plain executable with no launcher entry
+```
+
+The main executable is a GUI application unless its own table says `gui = false`.
+
+Formats with exactly one entry point — `osx`, `dmg`, `appimage`, `exe`, `ios`, `ipa` and
+`apk` — cannot carry more than one GUI application.  `cargo bundle` **fails with an
+explanation** when more than one executable is marked `gui` and such a format is requested:
+either drop `gui = true` from the extra binaries, build one bundle per GUI application
+(`cargo bundle --bin <name>`), or use `deb`, `msi` or `wxsmsi`, which support several.
 
 ### Mac OS X-specific settings
 
@@ -338,6 +378,8 @@ GPL-3.0-or-later consequence described above.
 
 `[package.metadata.bundle]` only applies to the main executable.
 Settings for other binaries can be specified in a `[package.metadata.bundle.bin.<binary name>]` section.
+This is also where `gui = true` marks a binary from `bins` as a GUI application (see
+[Multiple executables and GUI applications](#multiple-executables-and-gui-applications)).
 
 ```toml
 [package]

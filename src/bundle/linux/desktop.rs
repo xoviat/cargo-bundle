@@ -1,7 +1,7 @@
 //! FreeDesktop `.desktop` Application entry generation.
 
 use crate::bundle::localization::{LinuxDesktopLocalizations, escape_desktop_value};
-use crate::bundle::settings::DesktopAction;
+use crate::bundle::settings::{DesktopAction, Executable};
 use crate::bundle::{Settings, common};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -22,6 +22,7 @@ pub struct DesktopFileOptions {
 #[derive(Debug)]
 struct DesktopEntryInput<'a> {
     bin_name: &'a str,
+    icon_name: &'a str,
     app_name: &'a str,
     comment: &'a str,
     categories: Option<&'a str>,
@@ -72,7 +73,7 @@ fn render_desktop_entry(input: &DesktopEntryInput<'_>) -> String {
         None => writeln!(out, "Exec={}", input.bin_name).unwrap(),
     }
 
-    writeln!(out, "Icon={}", input.bin_name).unwrap();
+    writeln!(out, "Icon={}", input.icon_name).unwrap();
     writeln!(out, "Name={}", escape_desktop_value(input.app_name)).unwrap();
 
     // GenericName / Keywords bases + all Key[locale]=… lines.
@@ -149,7 +150,34 @@ pub fn generate_desktop_file(
     data_dir: &Path,
     options: &DesktopFileOptions,
 ) -> crate::Result<()> {
-    let bin_name = settings.binary_name();
+    let Some(main_executable) = settings.executables().first() else {
+        return Ok(());
+    };
+    generate_desktop_file_for(settings, data_dir, options, main_executable)
+}
+
+/// Generate one desktop file per GUI executable and store them under the
+/// `data_dir`.
+pub fn generate_desktop_files(
+    settings: &Settings,
+    data_dir: &Path,
+    options: &DesktopFileOptions,
+) -> crate::Result<()> {
+    for executable in settings.gui_executables() {
+        generate_desktop_file_for(settings, data_dir, options, executable)?;
+    }
+    Ok(())
+}
+
+/// Generate the desktop file of a single GUI executable.
+fn generate_desktop_file_for(
+    settings: &Settings,
+    data_dir: &Path,
+    options: &DesktopFileOptions,
+    executable: &Executable,
+) -> crate::Result<()> {
+    let is_main = executable.file_name() == settings.binary_name();
+    let bin_name = executable.file_name();
     let desktop_file_name = format!("{bin_name}.desktop");
     let desktop_file_path = data_dir
         .join("usr/share/applications")
@@ -158,30 +186,77 @@ pub fn generate_desktop_file(
 
     // desktop-file-validate and appimagetool both expect a Categories key;
     // default to Utility when the manifest doesn't set one.
-    let categories = match settings.app_category() {
+    let categories = match executable.category().or_else(|| settings.app_category()) {
         Some(category) => category.gnome_desktop_categories().to_string(),
         None => {
-            let _ = common::print_warning(
-                "No category set in bundle settings; defaulting to Categories=Utility; \
-                 in the .desktop file. Set `category` in [package.metadata.bundle] to \
-                 pick a proper one.",
-            );
+            if is_main {
+                let _ = common::print_warning(
+                    "No category set in bundle settings; defaulting to Categories=Utility; \
+                     in the .desktop file. Set `category` in [package.metadata.bundle] to \
+                     pick a proper one.",
+                );
+            }
             "Utility;".to_string()
         }
     };
 
+    // Bundle-wide settings describe the main application; the other GUI
+    // executables only get their own name, comment, icon and categories.
+    let exec_args = if is_main {
+        settings.linux_exec_args()
+    } else {
+        None
+    };
+    let mime_types: &[String] = if is_main {
+        settings.linux_mime_types()
+    } else {
+        &[]
+    };
+    let localizations = if is_main {
+        settings.linux_localizations()
+    } else {
+        None
+    };
+    let startup_wm_class = if is_main {
+        settings.linux_startup_wm_class()
+    } else {
+        None
+    };
+    let actions = if is_main {
+        settings.linux_desktop_actions()
+    } else {
+        None
+    };
+
+    let app_name = executable
+        .display_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| settings.bundle_name());
+    let comment = executable
+        .description()
+        .filter(|description| !description.is_empty())
+        .unwrap_or_else(|| settings.short_description());
+    // Executables with their own icons get them installed under their own
+    // name; the others point at the bundle's icons.
+    let icon_name = if executable.icon().is_some() {
+        bin_name
+    } else {
+        settings.binary_name()
+    };
+
     let contents = render_desktop_entry(&DesktopEntryInput {
         bin_name,
-        app_name: settings.bundle_name(),
-        comment: settings.short_description(),
+        app_name,
+        comment,
         categories: Some(&categories),
-        exec_args: settings.linux_exec_args(),
+        exec_args,
         use_terminal: settings.linux_use_terminal().unwrap_or(false),
-        mime_types: settings.linux_mime_types(),
-        localizations: settings.linux_localizations(),
-        startup_wm_class: settings.linux_startup_wm_class(),
+        mime_types,
+        localizations,
+        startup_wm_class,
         appimage_version: options.appimage_version.as_deref(),
-        actions: settings.linux_desktop_actions(),
+        actions,
+        icon_name,
     });
 
     file.write_all(contents.as_bytes())?;
@@ -200,6 +275,7 @@ mod tests {
         let mime = vec!["text/plain".to_string()];
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "My App",
             comment: "A short description",
             categories: Some("Utility;"),
@@ -229,6 +305,7 @@ mod tests {
     fn desktop_entry_omits_empty_mime_type() {
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "My App",
             comment: "",
             categories: None,
@@ -284,6 +361,7 @@ mod tests {
 
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "My App",
             comment: "A short description",
             categories: Some("Utility;"),
@@ -337,6 +415,7 @@ mod tests {
 
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "My App",
             comment: "",
             categories: None,
@@ -370,6 +449,7 @@ mod tests {
 
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "Name\\With\\Backslash",
             comment: "has\ttab",
             categories: None,
@@ -426,6 +506,7 @@ mod tests {
 
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "My App",
             comment: "",
             categories: Some("Utility;"),
@@ -472,6 +553,7 @@ mod tests {
 
         let contents = render_desktop_entry(&DesktopEntryInput {
             bin_name: "myapp",
+            icon_name: "myapp",
             app_name: "My App",
             comment: "",
             categories: None,

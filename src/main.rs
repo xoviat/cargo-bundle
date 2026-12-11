@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use std::env;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 #[macro_export]
@@ -34,9 +34,10 @@ fn about_info() -> String {
 #[derive(clap::Parser, Clone)]
 #[command(version = version_0!(), author = clap::crate_authors!(", "), bin_name = "cargo bundle", about = about_info())]
 pub struct Cli {
-    /// Bundle the specified binary
+    /// Bundle the specified binary. May be repeated: the first entry is the
+    /// main executable, the remaining ones are shipped alongside it.
     #[arg(short, long, value_name = "NAME")]
-    pub bin: Option<String>,
+    pub bin: Vec<String>,
 
     /// Bundle the specified example
     #[arg(short, long, value_name = "NAME", conflicts_with = "bin")]
@@ -115,12 +116,16 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
         cargo.arg(format!("--features={features}"));
     }
     match settings.build_artifact() {
+        // An unrestricted `cargo build` already compiles every `[[bin]]`
+        // target, so the additional binaries need no extra arguments here.
         BuildArtifact::Main => {}
         BuildArtifact::Bin(name) => {
             cargo.arg(format!("--bin={name}"));
+            add_bin_args_for_shipped_executables(&mut cargo, settings);
         }
         BuildArtifact::Example(name) => {
             cargo.arg(format!("--example={name}"));
+            add_bin_args_for_shipped_executables(&mut cargo, settings);
         }
     }
     match settings.build_profile() {
@@ -149,14 +154,38 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
     Ok(())
 }
 
-/// Merges the per-target binaries into one universal binary with `lipo`.
-/// Does nothing when fewer than two target triples were requested.
+/// Adds `--bin` arguments for the shipped executables that cargo would not
+/// build anyway.  An unrestricted `cargo build` already compiles every
+/// `[[bin]]` target, so no arguments are needed for the main executable
+/// selection in that case.
+fn add_bin_args_for_shipped_executables(cargo: &mut process::Command, settings: &Settings) {
+    for executable in settings.executables().iter().skip(1) {
+        cargo.arg(format!("--bin={}", executable.name()));
+    }
+}
+
+/// Merges the per-target binaries into one universal binary with `lipo`,
+/// for the main executable and for every additional binary.
 fn combine_universal_binary(settings: &Settings) -> crate::Result<()> {
-    let input_binary_paths = settings.universal_input_binary_paths();
+    combine_artifact(
+        settings.universal_input_binary_paths(),
+        settings.binary_path(),
+    )?;
+    for executable in settings.executables().iter().skip(1) {
+        combine_artifact(executable.universal_input_paths(), executable.path())?;
+    }
+    Ok(())
+}
+
+/// Merges `input_binary_paths` into `output_binary_path` with `lipo`.
+/// Does nothing when no input paths were requested.
+fn combine_artifact(
+    input_binary_paths: &[PathBuf],
+    output_binary_path: &Path,
+) -> crate::Result<()> {
     if input_binary_paths.is_empty() {
         return Ok(());
     }
-    let output_binary_path = settings.binary_path();
     if let Some(parent) = output_binary_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

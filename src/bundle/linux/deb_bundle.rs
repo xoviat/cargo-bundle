@@ -21,8 +21,8 @@
 use crate::bundle::{
     Settings, common,
     linux::{
-        DesktopFileOptions, create_file_with_data, generate_desktop_file, generate_icon_files,
-        generate_md5sum, tar_and_gzip_dir, total_dir_size,
+        DesktopFileOptions, create_file_with_data, generate_desktop_files, generate_icon_files,
+        generate_md5sum, install_icon_files, tar_and_gzip_dir, total_dir_size,
     },
 };
 use anyhow::Context;
@@ -57,13 +57,29 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
 
     // Generate data files.
     let data_dir = package_dir.join("data");
-    let binary_dest = data_dir.join("usr/bin").join(settings.binary_name());
-    common::copy_file(settings.binary_path(), &binary_dest)
-        .with_context(|| "Failed to copy binary file")?;
+    for executable in settings.executables() {
+        let dest = data_dir.join("usr/bin").join(executable.file_name());
+        common::copy_file(executable.path(), &dest)
+            .with_context(|| format!("Failed to copy executable {:?}", executable.path()))?;
+    }
     transfer_resource_files(settings, &data_dir)
         .with_context(|| "Failed to copy resource files")?;
     generate_icon_files(settings, &data_dir).with_context(|| "Failed to create icon files")?;
-    generate_desktop_file(settings, &data_dir, &DesktopFileOptions::default())
+    // GUI executables that configure their own icons get them installed
+    // under their own name.
+    for executable in settings.gui_executables() {
+        if executable.icon().is_some() && executable.file_name() != settings.binary_name() {
+            install_icon_files(
+                settings.icon_files_for(executable),
+                executable.file_name(),
+                &data_dir,
+            )
+            .with_context(|| {
+                format!("Failed to create icon files for `{}`", executable.name())
+            })?;
+        }
+    }
+    generate_desktop_files(settings, &data_dir, &DesktopFileOptions::default())
         .with_context(|| "Failed to create desktop file")?;
 
     // Generate control files.

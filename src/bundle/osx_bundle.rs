@@ -137,10 +137,11 @@ impl DylibInfo {
 
 fn copy_binary_to_bundle(bundle_directory: &Path, settings: &Settings) -> crate::Result<()> {
     let dest_dir = bundle_directory.join("MacOS");
-    common::copy_file(
-        settings.binary_path(),
-        &dest_dir.join(settings.binary_name()),
-    )
+    for executable in settings.executables() {
+        common::copy_file(executable.path(), &dest_dir.join(executable.file_name()))
+            .with_context(|| format!("Failed to copy executable {:?}", executable.path()))?;
+    }
+    Ok(())
 }
 trait PlistEntryFormatter {
     fn format_plist_entry(&self) -> String;
