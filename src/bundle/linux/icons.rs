@@ -86,11 +86,20 @@ fn install_other_icon(
 
 /// Generate the icon files and store them under the `data_dir`.
 pub fn generate_icon_files(settings: &Settings, data_dir: &Path) -> crate::Result<()> {
+    install_icon_files(settings.icon_files(), settings.binary_name(), data_dir)
+}
+
+/// Install one executable's icon files, named after that executable, under
+/// the `data_dir`.
+pub fn install_icon_files(
+    icon_files: impl Iterator<Item = crate::Result<PathBuf>>,
+    binary_name: &str,
+    data_dir: &Path,
+) -> crate::Result<()> {
     let base_directory = data_dir.join("usr/share/icons/hicolor");
-    let binary_name = settings.binary_name();
     let mut seen_sizes = BTreeSet::new();
 
-    for icon_path in settings.icon_files() {
+    for icon_path in icon_files {
         let icon_path = icon_path?;
         match icon_path.extension().and_then(OsStr::to_str) {
             Some("svg") => {

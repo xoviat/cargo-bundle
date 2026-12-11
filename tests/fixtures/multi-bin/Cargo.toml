@@ -1,0 +1,52 @@
+[package]
+name = "multibin"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture package with several executables"
+
+# Detach from the repository's workspace so `cargo metadata` can run on this
+# manifest on its own.
+[workspace]
+
+[[bin]]
+name = "multibin"
+path = "src/bin/main.rs"
+
+[[bin]]
+name = "multibin-tool"
+path = "src/bin/tool.rs"
+
+[[bin]]
+name = "multibin-helper"
+path = "src/bin/helper.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.multibin"
+name = "MultiBin"
+short_description = "A fixture with several executables"
+bins = ["multibin", "multibin-tool", "multibin-helper"]
+
+# `multibin` (the main executable) is a GUI application by default.
+[package.metadata.bundle.bin.multibin-tool]
+gui = true
+name = "MultiBin Tool"
+short_description = "The MultiBin tool"
+
+# `multibin-helper` ships without an entry point of its own.
+
+# A service hosted by a non-GUI executable: this exercises the component
+# binding as well as the service tables in both Windows formats.
+[package.metadata.bundle.services.multibin_worker]
+name = "multibin-worker"
+display_name = "MultiBin Worker"
+description = "The MultiBin worker"
+binary = "multibin-helper"
+start = "auto"
+arguments = "--service"
+dependencies = ["RpcSs", "+LoadOrderGroup"]
+
+# Linux (systemd) settings: the same service definition also becomes a unit
+# in the `deb` package.
+restart = "on-failure"
+after = ["network.target"]
+wanted_by = ["multi-user.target"]

@@ -49,7 +49,8 @@ bundle; the input binary is not modified.
 
 ## Flags
   ```plaintext
-  -b, --bin <NAME>           Bundle the specified binary
+  -b, --bin <NAME>           Bundle the specified binary; may be repeated, the
+                             first entry is the main executable
   -e, --example <NAME>       Bundle the specified example
   -f, --format <FORMAT>      Which bundle format to produce [possible values: deb, ios, msi, wxsmsi, osx, rpm, appimage]
   -r, --release              Build a bundle from a target built in release mode
@@ -113,6 +114,10 @@ These settings apply to bundles for all (or most) OSes.
  * `short_description`: [OPTIONAL] A short, one-line description of the application. If this is not present, then it
                         will use the `description` value from your `Cargo.toml` file.
  * `long_description`: [OPTIONAL] A longer, multi-line description of the application.
+ * `bins`: [OPTIONAL] The executables that ship in the bundle.  The main executable is
+           always included; the remaining entries are copied next to it.  When `--bin` is
+           not given, the first entry is the main executable.  See
+           [Multiple executables and GUI applications](#multiple-executables-and-gui-applications).
 
 note: `description` is also **required** in the `[package]` section.
 
@@ -222,6 +227,122 @@ These settings are used only when bundling `deb` packages.
 * `deb_depends`: A list of strings indicating other packages (e.g. shared
   libraries) that this package depends on to be installed.  If present, this
   forms the `Depends:` field of the `deb` package control file.
+
+### Services
+
+`[package.metadata.bundle.services.<key>]` declares a service that the installer manages.
+`<key>` is a local identifier used to generate installer row, element and unit file names,
+and is also the default service name.  The `msi` and `wxsmsi` formats install it as a
+**Windows service**, the `deb` format as a **systemd unit**.  The remaining formats cannot
+install services (`osx`, `dmg`, `appimage`, `exe`, `ios`, `ipa`, `apk`) and print a warning
+instead.
+
+Fields shared by both platforms:
+
+* `name`: [OPTIONAL] Service name (Service Control Manager name, or systemd unit name).
+  Defaults to `<key>`.  Windows rejects `/` and `\`; systemd unit names may only contain
+  letters, digits and `:_.-@`.
+* `display_name`: [OPTIONAL] Name shown in service management UIs.  Defaults to `name`.
+* `description`: [OPTIONAL] Service description (`Description=` in the unit).
+* `binary`: [OPTIONAL] The bundled executable that hosts the service; must name the main
+  executable or an entry of `bins`.  Defaults to the main executable.
+* `arguments`: [OPTIONAL] Command-line arguments passed to the service executable.
+* `account`: [OPTIONAL] Account the service runs as: `"LocalSystem"` or `".\\USER"` on
+  Windows, the `User=` of the unit on Linux.
+* `start`: [OPTIONAL] `"auto"` (default), `"demand"` or `"disabled"`.
+* `start_on_install`, `stop_on_uninstall`, `remove_on_uninstall`: [OPTIONAL] What the
+  installer does with the service.  All three default to `true`.
+
+Windows-only fields (`msi` and `wxsmsi`):
+
+* `type`: [OPTIONAL] `"ownProcess"` (default) or `"shareProcess"`.
+* `error_control`: [OPTIONAL] `"ignore"`, `"normal"` (default) or `"critical"`.
+* `password`: [OPTIONAL] Password for `account`.
+* `dependencies`: [OPTIONAL] Services, or load-order groups when prefixed with `+`, that must
+  start before this service.
+* `load_order_group`: [OPTIONAL] Load-order group the service belongs to.
+* `interactive`: [OPTIONAL] Whether the service may interact with the desktop.  Defaults to
+  `false`.
+* `vital`: [OPTIONAL] Fail the installation when the service cannot be created.  Defaults to
+  `true`.
+* `wait`: [OPTIONAL] Wait for the service to reach the requested state.  Defaults to `true`.
+* `stop_on_install`, `start_on_uninstall`, `remove_on_install`: [OPTIONAL] More installer
+  actions.  `stop_on_install` defaults to `true`; `start_on_uninstall` and
+  `remove_on_install` default to `false`.
+
+Linux-only fields (`deb`, systemd):
+
+* `restart`: [OPTIONAL] `Restart=` policy: `"no"` (default), `"on-success"`,
+  `"on-failure"`, `"on-abnormal"`, `"on-abort"`, `"on-watchdog"` or `"always"`.
+* `enable`: [OPTIONAL] Whether the unit is enabled at install time.  Defaults to `true` when
+  `start` is `"auto"`.
+* `wanted_by`: [OPTIONAL] `[Install] WantedBy=` targets.  Defaults to
+  `["multi-user.target"]`.
+* `after`, `requires`, `wants`: [OPTIONAL] `After=`, `Requires=` and `Wants=` unit lists.
+
+One definition covers both platforms:
+
+```toml
+[[bin]]
+name = "acme"
+path = "src/bin/acme.rs"
+
+[[bin]]
+name = "acmed"
+path = "src/bin/acmed.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.acme"
+bins = ["acme", "acmed"]
+
+[package.metadata.bundle.services.acme_worker]
+name = "acme-worker"
+display_name = "Acme Worker"
+description = "Processes Acme jobs"
+binary = "acmed"
+start = "auto"
+arguments = "--service"
+restart = "on-failure"      # Linux only
+dependencies = ["RpcSs"]    # Windows only
+```
+
+The `deb` package then contains `usr/lib/systemd/system/acme-worker.service` plus `postinst`,
+`prerm` and `postrm` scripts that daemon-reload, enable, start, stop and remove the unit.
+
+### Multiple executables and GUI applications
+
+`bins` lists every executable that ships in the bundle.  They are copied next to each other
+(`/usr/bin`, `Contents/MacOS/`, the MSI install folder, …).  `--bin` may be repeated for the
+same effect on the command line: the first `--bin` entry, else the first `bins` entry, else
+the package's default `[[bin]]` target is the main executable.
+
+```toml
+[package.metadata.bundle]
+bins = ["acme", "acme-cli"]
+```
+
+An executable becomes a GUI application — it gets its own entry point, that is its own
+`.desktop` file on Linux and its own Start Menu and Desktop shortcuts on Windows — by
+setting `gui = true` in its `[package.metadata.bundle.bin.<name>]` table:
+
+```toml
+[package.metadata.bundle.bin.acme]
+gui = true            # defaults to true for the main executable
+name = "Acme"
+icon = ["icons/acme.png"]
+short_description = "The Acme application"
+
+[package.metadata.bundle.bin.acme-cli]
+# no `gui`: shipped as a plain executable with no launcher entry
+```
+
+The main executable is a GUI application unless its own table says `gui = false`.
+
+Formats with exactly one entry point — `osx`, `dmg`, `appimage`, `exe`, `ios`, `ipa` and
+`apk` — cannot carry more than one GUI application.  `cargo bundle` **fails with an
+explanation** when more than one executable is marked `gui` and such a format is requested:
+either drop `gui = true` from the extra binaries, build one bundle per GUI application
+(`cargo bundle --bin <name>`), or use `deb`, `msi` or `wxsmsi`, which support several.
 
 ### Mac OS X-specific settings
 
@@ -338,6 +459,8 @@ GPL-3.0-or-later consequence described above.
 
 `[package.metadata.bundle]` only applies to the main executable.
 Settings for other binaries can be specified in a `[package.metadata.bundle.bin.<binary name>]` section.
+This is also where `gui = true` marks a binary from `bins` as a GUI application (see
+[Multiple executables and GUI applications](#multiple-executables-and-gui-applications)).
 
 ```toml
 [package]

@@ -45,8 +45,12 @@ impl<'a> AppDirectory<'a> {
         let binary_relative_destination = self.binary_relative_path();
         let binary_absolute_destination = self.path.join(&binary_relative_destination);
 
-        common::copy_file(self.settings.binary_path(), &binary_absolute_destination)?;
-        set_executable_permissions(&binary_absolute_destination)?;
+        // Every executable in the bundle ships in `usr/bin`.
+        for executable in self.settings.executables() {
+            let destination = self.path.join("usr/bin").join(executable.file_name());
+            common::copy_file(executable.path(), &destination)?;
+            set_executable_permissions(&destination)?;
+        }
 
         // Bundle shared libraries alongside the executable.
         let usr_lib_directory = self.path.join("usr/lib");

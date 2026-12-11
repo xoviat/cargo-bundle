@@ -21,8 +21,9 @@
 use crate::bundle::{
     Settings, common,
     linux::{
-        DesktopFileOptions, create_file_with_data, generate_desktop_file, generate_icon_files,
-        generate_md5sum, tar_and_gzip_dir, total_dir_size,
+        DesktopFileOptions, create_file_with_data, generate_desktop_files, generate_icon_files,
+        generate_md5sum, render_maintainer_scripts, generate_unit_files, install_icon_files,
+        tar_and_gzip_dir, total_dir_size,
     },
 };
 use anyhow::Context;
@@ -57,19 +58,46 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
 
     // Generate data files.
     let data_dir = package_dir.join("data");
-    let binary_dest = data_dir.join("usr/bin").join(settings.binary_name());
-    common::copy_file(settings.binary_path(), &binary_dest)
-        .with_context(|| "Failed to copy binary file")?;
+    for executable in settings.executables() {
+        let dest = data_dir.join("usr/bin").join(executable.file_name());
+        common::copy_file(executable.path(), &dest)
+            .with_context(|| format!("Failed to copy executable {:?}", executable.path()))?;
+    }
     transfer_resource_files(settings, &data_dir)
         .with_context(|| "Failed to copy resource files")?;
     generate_icon_files(settings, &data_dir).with_context(|| "Failed to create icon files")?;
-    generate_desktop_file(settings, &data_dir, &DesktopFileOptions::default())
+    // GUI executables that configure their own icons get them installed
+    // under their own name.
+    for executable in settings.gui_executables() {
+        if executable.icon().is_some() && executable.file_name() != settings.binary_name() {
+            install_icon_files(
+                settings.icon_files_for(executable),
+                executable.file_name(),
+                &data_dir,
+            )
+            .with_context(|| {
+                format!("Failed to create icon files for `{}`", executable.name())
+            })?;
+        }
+    }
+    generate_desktop_files(settings, &data_dir, &DesktopFileOptions::default())
         .with_context(|| "Failed to create desktop file")?;
+    generate_unit_files(settings, &data_dir).with_context(|| "Failed to create systemd units")?;
 
     // Generate control files.
     let control_dir = package_dir.join("control");
     generate_control_file(settings, arch, &control_dir, &data_dir)
         .with_context(|| "Failed to create control file")?;
+    let maintainer_scripts = render_maintainer_scripts(settings)
+        .with_context(|| "Failed to create maintainer scripts")?;
+    for (name, contents) in maintainer_scripts {
+        let path = control_dir.join(&name);
+        let mut file = common::create_file(&path)
+            .with_context(|| format!("Failed to create maintainer script {name}"))?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("Failed to write maintainer script {name}"))?;
+        file.flush()?;
+    }
     generate_md5sums(&control_dir, &data_dir).with_context(|| "Failed to create md5sums file")?;
 
     // Generate `debian-binary` file; see
