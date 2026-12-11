@@ -69,6 +69,20 @@ fn validate_bundle_inputs(
             );
         }
     }
+    if settings.services().is_some()
+        && !package_types.iter().any(|package_type| {
+            matches!(
+                package_type,
+                PackageType::WindowsMsi | PackageType::WxsMsi | PackageType::Deb
+            )
+        })
+    {
+        common::print_warning(
+            "Services are only installed by the `msi` and `wxsmsi` formats (Windows services) \
+             and by `deb` (systemd units); ignoring the `[package.metadata.bundle.services]` \
+             section for this bundle",
+        )?;
+    }
     Ok(())
 }
 

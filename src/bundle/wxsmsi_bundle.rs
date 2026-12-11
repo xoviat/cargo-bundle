@@ -1,4 +1,4 @@
-use super::settings::Settings;
+use super::settings::{ServiceSettings, Settings};
 use super::signing;
 use quick_xml::se::Serializer;
 use serde::Serialize;
@@ -254,6 +254,41 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         build_directory_structure(&mut root_directories, &relative_path, comp);
     }
 
+    // Attach the configured services to the component of the executable
+    // that hosts them, since a service's key path must be its executable.
+    let has_services = settings
+        .services()
+        .is_some_and(|services| !services.is_empty());
+    if let Some(services) = settings.services() {
+        for (key, service) in services {
+            let executable_name = settings.service_executable(service)?;
+            let index = settings
+                .executables()
+                .iter()
+                .position(|executable| executable.file_name() == executable_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Executable `{executable_name}` is not part of this bundle")
+                })?;
+            let file_id = sanitize_identifier(&executable_name, '_', false);
+            let component_id = if index == 0 {
+                "MainExecutableComponent".to_string()
+            } else {
+                format!("{file_id}_Component")
+            };
+            let component = installfolder_components
+                .iter_mut()
+                .find(|component| component.id.as_deref() == Some(component_id.as_str()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Component `{component_id}` was not generated")
+                })?;
+            component
+                .service_install
+                .push(service_install_element(key, service));
+            if let Some(control) = service_control_element(key, service) {
+                component.service_control.push(control);
+            }
+        }
+    }
 
     let package_id = format!(
         "{}_{}",
@@ -319,7 +354,9 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                 },
                 Property {
                     id: "WIXUI_EXITDIALOGOPTIONALCHECKBOX".to_string(),
-                    value: "1".to_string(),
+                    // A service is started by the installer, not by launching
+                    // the executable, so the exit dialog offers no launch.
+                    value: if has_services { "0" } else { "1" }.to_string(),
                 },
             ],
             custom_action: CustomAction {
@@ -604,6 +641,65 @@ struct StandardDirectory {
     components: Vec<Component>,
 }
 
+/// A service installed for the parent component.
+#[derive(Clone, Serialize)]
+struct ServiceInstall {
+    #[serde(rename = "@Id")]
+    id: String,
+    #[serde(rename = "@Name")]
+    name: String,
+    #[serde(rename = "@DisplayName", skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(rename = "@Description", skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(rename = "@Type")]
+    service_type: String,
+    #[serde(rename = "@Start")]
+    start: String,
+    #[serde(rename = "@ErrorControl")]
+    error_control: String,
+    #[serde(rename = "@Vital", skip_serializing_if = "Option::is_none")]
+    vital: Option<String>,
+    #[serde(rename = "@Interactive", skip_serializing_if = "Option::is_none")]
+    interactive: Option<String>,
+    #[serde(rename = "@Account", skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(rename = "@Password", skip_serializing_if = "Option::is_none")]
+    password: Option<String>,
+    #[serde(rename = "@Arguments", skip_serializing_if = "Option::is_none")]
+    arguments: Option<String>,
+    #[serde(rename = "@LoadOrderGroup", skip_serializing_if = "Option::is_none")]
+    load_order_group: Option<String>,
+    #[serde(rename = "ServiceDependency", skip_serializing_if = "Vec::is_empty")]
+    dependencies: Vec<ServiceDependency>,
+}
+
+/// A service or load-order group a service depends on.
+#[derive(Clone, Serialize)]
+struct ServiceDependency {
+    #[serde(rename = "@Id")]
+    id: String,
+    #[serde(rename = "@Group", skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+}
+
+/// Starts, stops and removes a service for the parent component.
+#[derive(Clone, Serialize)]
+struct ServiceControl {
+    #[serde(rename = "@Id")]
+    id: String,
+    #[serde(rename = "@Name")]
+    name: String,
+    #[serde(rename = "@Start", skip_serializing_if = "Option::is_none")]
+    start: Option<String>,
+    #[serde(rename = "@Stop", skip_serializing_if = "Option::is_none")]
+    stop: Option<String>,
+    #[serde(rename = "@Remove", skip_serializing_if = "Option::is_none")]
+    remove: Option<String>,
+    #[serde(rename = "@Wait", skip_serializing_if = "Option::is_none")]
+    wait: Option<String>,
+}
+
 #[derive(Serialize)]
 struct Directory {
     #[serde(rename = "@Id")]
@@ -632,6 +728,10 @@ struct Component {
     remove_file: Option<RemoveFile>,
     #[serde(rename = "File", skip_serializing_if = "Option::is_none")]
     file: Option<File>,
+    #[serde(rename = "ServiceInstall", skip_serializing_if = "Vec::is_empty")]
+    service_install: Vec<ServiceInstall>,
+    #[serde(rename = "ServiceControl", skip_serializing_if = "Vec::is_empty")]
+    service_control: Vec<ServiceControl>,
 }
 
 #[derive(Clone, Serialize)]
@@ -799,6 +899,71 @@ fn sanitize_identifier(input: &str, replacement: char, to_lowercase: bool) -> St
     } else {
         result
     }
+}
+
+/// A WiX identifier: sanitized, and never starting with a digit.
+fn wix_id(input: &str) -> String {
+    let sanitized = sanitize_identifier(input, '_', false);
+    if sanitized.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("id_{sanitized}")
+    } else {
+        sanitized
+    }
+}
+
+/// The `ServiceInstall` element for one configured service.
+fn service_install_element(key: &str, service: &ServiceSettings) -> ServiceInstall {
+    let dependencies = service
+        .dependencies
+        .iter()
+        .flatten()
+        .map(|dependency| {
+            // A leading `+` marks a load-order group rather than a service.
+            let (id, group) = dependency
+                .strip_prefix('+')
+                .map(|group| (group, Some("yes".to_string())))
+                .unwrap_or((dependency.as_str(), None));
+            ServiceDependency {
+                id: id.to_string(),
+                group,
+            }
+        })
+        .collect();
+    ServiceInstall {
+        id: wix_id(&format!("ServiceInstall_{}", service.service_name(key))),
+        name: service.service_name(key).to_string(),
+        display_name: service.display_name.clone(),
+        description: service.description.clone(),
+        service_type: service.wix_service_type().to_string(),
+        start: service.wix_start_type().to_string(),
+        error_control: service.wix_error_control().to_string(),
+        vital: Some(if service.vital() { "yes" } else { "no" }.to_string()),
+        interactive: service.interactive().then(|| "yes".to_string()),
+        account: service.account.clone(),
+        password: service.password.clone(),
+        arguments: service.arguments.clone(),
+        load_order_group: service.load_order_group.clone(),
+        dependencies,
+    }
+}
+
+/// The `ServiceControl` element for one configured service, or `None` when
+/// the installer neither starts, stops nor removes the service.
+fn service_control_element(key: &str, service: &ServiceSettings) -> Option<ServiceControl> {
+    let start = service.wix_control_start();
+    let stop = service.wix_control_stop();
+    let remove = service.wix_control_remove();
+    if start.is_none() && stop.is_none() && remove.is_none() {
+        return None;
+    }
+    Some(ServiceControl {
+        id: wix_id(&format!("ServiceControl_{}", service.service_name(key))),
+        name: service.service_name(key).to_string(),
+        start: start.map(str::to_string),
+        stop: stop.map(str::to_string),
+        remove: remove.map(str::to_string),
+        wait: service.wait().then(|| "yes".to_string()),
+    })
 }
 
 fn generate_component_id_from_path(path_str: &str) -> String {
@@ -978,6 +1143,95 @@ fn add_component_to_directory(
 mod tests {
     use super::*;
 
+    fn sample_service() -> ServiceSettings {
+        ServiceSettings {
+            name: Some("acme-worker".to_string()),
+            display_name: Some("Acme Worker".to_string()),
+            description: Some("Processes jobs".to_string()),
+            account: Some("LocalSystem".to_string()),
+            arguments: Some("--service".to_string()),
+            dependencies: Some(vec!["RpcSs".to_string(), "+LoadOrderGroup".to_string()]),
+            ..ServiceSettings::default()
+        }
+    }
+
+    fn serialize(component: &Component) -> String {
+        let mut buffer = String::new();
+        let mut serializer = Serializer::new(&mut buffer);
+        serializer.indent(' ', 2);
+        component.serialize(serializer).unwrap();
+        buffer
+    }
+
+    #[test]
+    fn service_install_element_maps_to_wix_attributes() {
+        let service = sample_service();
+        let element = service_install_element("acme_worker", &service);
+        assert_eq!(element.id, "ServiceInstall_acme_worker");
+        assert_eq!(element.name, "acme-worker");
+        assert_eq!(element.service_type, "ownProcess");
+        assert_eq!(element.start, "auto");
+        assert_eq!(element.error_control, "normal");
+        assert_eq!(element.vital.as_deref(), Some("yes"));
+        assert_eq!(element.dependencies.len(), 2);
+        assert_eq!(element.dependencies[0].id, "RpcSs");
+        assert_eq!(element.dependencies[0].group, None);
+        assert_eq!(element.dependencies[1].id, "LoadOrderGroup");
+        assert_eq!(element.dependencies[1].group.as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn service_elements_serialize_into_a_component() {
+        let service = sample_service();
+        let component = Component {
+            id: Some("MainExecutableComponent".to_string()),
+            guid: Some("*".to_string()),
+            service_install: vec![service_install_element("acme_worker", &service)],
+            service_control: service_control_element("acme_worker", &service)
+                .into_iter()
+                .collect(),
+            ..Component::default()
+        };
+        let xml = serialize(&component);
+
+        assert!(
+            xml.contains(r#"<ServiceInstall Id="ServiceInstall_acme_worker" Name="acme-worker""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"DisplayName="Acme Worker""#) && xml.contains(r#"Type="ownProcess""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<ServiceDependency Id="RpcSs""#)
+                && xml.contains(r#"Id="LoadOrderGroup" Group="yes""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<ServiceControl Id="ServiceControl_acme_worker" Name="acme-worker""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"Start="install""#)
+                && xml.contains(r#"Stop="both""#)
+                && xml.contains(r#"Remove="uninstall""#),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn a_service_the_installer_never_touches_has_no_control_element() {
+        let service = ServiceSettings {
+            start_on_install: Some(false),
+            stop_on_install: Some(false),
+            stop_on_uninstall: Some(false),
+            remove_on_uninstall: Some(false),
+            ..ServiceSettings::default()
+        };
+        assert!(service_control_element("idle", &service).is_none());
+    }
+
+    /// Settings for the `multi-bin` fixture, with the dummy executables that
     /// `CARGO_BUNDLE_SKIP_BUILD` expects already in place.
     fn fixture_settings() -> Settings {
         use clap::Parser;
@@ -998,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn wix_document_carries_gui_shortcuts() {
+    fn wix_document_carries_gui_shortcuts_and_services() {
         let settings = fixture_settings();
         let wxs_path = settings
             .project_out_directory()
@@ -1025,6 +1279,52 @@ mod tests {
         assert!(
             !xml.contains("multibin_helper_exe_DesktopShortcut"),
             "a non-GUI executable must not get a shortcut:\n{xml}"
+        );
+
+        // The service is declared on the component of its executable.
+        assert_eq!(
+            xml.matches("<ServiceInstall").count(),
+            1,
+            "exactly one service was configured"
+        );
+        assert!(
+            xml.contains(r#"<ServiceInstall Id="ServiceInstall_multibin_worker" Name="multibin-worker""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"DisplayName="MultiBin Worker""#)
+                && xml.contains(r#"Description="The MultiBin worker""#)
+                && xml.contains(r#"Arguments="--service""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<ServiceControl Id="ServiceControl_multibin_worker" Name="multibin-worker" Start="install" Stop="both" Remove="uninstall" Wait="yes""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<ServiceDependency Id="RpcSs""#)
+                && xml.contains(r#"Id="LoadOrderGroup" Group="yes""#),
+            "{xml}"
+        );
+
+        // The service is hosted by `multibin-helper`, so its component must
+        // carry the service elements.
+        let helper_component = xml
+            .find("Id=\"multibin_helper_exe_Component\"")
+            .expect("helper component missing");
+        let service_install = xml
+            .find("<ServiceInstall")
+            .expect("ServiceInstall missing");
+        assert!(
+            service_install > helper_component,
+            "the service must be declared on the component that hosts it"
+        );
+
+        // A service is started by the installer, so the exit dialog does not
+        // offer to launch the executable.
+        assert!(
+            xml.contains(r#"Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="0""#),
+            "{xml}"
         );
     }
 }

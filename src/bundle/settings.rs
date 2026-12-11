@@ -204,6 +204,367 @@ pub struct AndroidSettings {
     pub signing_key: Option<PathBuf>,
 }
 
+/// When the Windows service control manager should start a service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceStartType {
+    /// Started during system startup (`SERVICE_AUTO_START`).
+    Auto,
+    /// Started when the service control manager requests it
+    /// (`SERVICE_DEMAND_START`).
+    Demand,
+    /// Can never be started (`SERVICE_DISABLED`).
+    Disabled,
+}
+
+/// The process model of a Windows service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceKind {
+    /// Runs in its own process (`SERVICE_WIN32_OWN_PROCESS`).
+    OwnProcess,
+    /// Shares a process with other services (`SERVICE_WIN32_SHARE_PROCESS`).
+    ShareProcess,
+}
+
+/// What Windows does when a service fails to start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceErrorControl {
+    /// Log the error and continue (`SERVICE_ERROR_IGNORE`).
+    Ignore,
+    /// Log the error, show a message box, and continue
+    /// (`SERVICE_ERROR_NORMAL`).
+    Normal,
+    /// Log the error and restart with the last known good configuration
+    /// (`SERVICE_ERROR_CRITICAL`).
+    Critical,
+}
+
+/// How systemd restarts a service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+pub enum ServiceRestart {
+    #[serde(rename = "no")]
+    No,
+    #[serde(rename = "on-success")]
+    OnSuccess,
+    #[serde(rename = "on-failure")]
+    OnFailure,
+    #[serde(rename = "on-abnormal")]
+    OnAbnormal,
+    #[serde(rename = "on-abort")]
+    OnAbort,
+    #[serde(rename = "on-watchdog")]
+    OnWatchdog,
+    #[serde(rename = "always")]
+    Always,
+}
+
+impl ServiceRestart {
+    /// The `Restart=` value of a systemd unit.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ServiceRestart::No => "no",
+            ServiceRestart::OnSuccess => "on-success",
+            ServiceRestart::OnFailure => "on-failure",
+            ServiceRestart::OnAbnormal => "on-abnormal",
+            ServiceRestart::OnAbort => "on-abort",
+            ServiceRestart::OnWatchdog => "on-watchdog",
+            ServiceRestart::Always => "always",
+        }
+    }
+}
+
+/// A service installed by a bundle.
+///
+/// Services are declared in a
+/// `[package.metadata.bundle.services.<key>]` table, where `<key>` is a local
+/// identifier used to generate installer row, element and unit file names.
+/// The `msi` and `wxsmsi` formats install them as Windows services, the `deb`
+/// format as a systemd unit; the remaining fields are platform-specific and
+/// documented below.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSettings {
+    /// Service name in the service control manager.  Defaults to the table
+    /// key.  Must not contain `/` or `\`.
+    pub name: Option<String>,
+    /// Name shown in service management UIs.  Defaults to `name`.
+    pub display_name: Option<String>,
+    /// Description of the service.
+    pub description: Option<String>,
+    /// The bundled binary that hosts the service; must name the main
+    /// executable or one of `bins`.  Defaults to the main executable.
+    pub binary: Option<String>,
+    /// When the service starts.  Defaults to `auto`.
+    pub start: Option<ServiceStartType>,
+    /// The service process model.  Defaults to `ownProcess`.
+    #[serde(rename = "type")]
+    pub kind: Option<ServiceKind>,
+    /// Action taken when the service fails at startup.  Defaults to `normal`.
+    pub error_control: Option<ServiceErrorControl>,
+    /// Account the service runs as, e.g. `LocalSystem` or `.\USER`.
+    pub account: Option<String>,
+    /// Password for `account`.
+    pub password: Option<String>,
+    /// Command-line arguments passed to the service executable.
+    pub arguments: Option<String>,
+    /// Services, or load-order groups when prefixed with `+`, that must be
+    /// started before this service.
+    pub dependencies: Option<Vec<String>>,
+    /// Load-order group the service is a member of.
+    pub load_order_group: Option<String>,
+    /// Whether the service may interact with the desktop.  Defaults to
+    /// `false`.
+    pub interactive: Option<bool>,
+    /// Fail the installation when the service cannot be installed.
+    /// Defaults to `true`.
+    pub vital: Option<bool>,
+    /// Wait for the service to reach the requested state.  Defaults to
+    /// `true`.
+    pub wait: Option<bool>,
+    /// Start the service during installation.  Defaults to `true`.
+    pub start_on_install: Option<bool>,
+    /// Stop a running service during installation.  Defaults to `true`.
+    pub stop_on_install: Option<bool>,
+    /// Start the service during uninstallation.  Defaults to `false`.
+    pub start_on_uninstall: Option<bool>,
+    /// Stop the service during uninstallation.  Defaults to `true`.
+    pub stop_on_uninstall: Option<bool>,
+    /// Delete the service during installation (useful when an upgrade must
+    /// recreate it).  Defaults to `false`.
+    pub remove_on_install: Option<bool>,
+    /// Delete the service during uninstallation.  Defaults to `true`.
+    pub remove_on_uninstall: Option<bool>,
+    // Linux (systemd) settings:
+    /// How systemd restarts the service.  Defaults to `no`, which is
+    /// systemd's own default.
+    pub restart: Option<ServiceRestart>,
+    /// Whether the unit is enabled at install time.  Defaults to `true` when
+    /// `start` is `auto`.
+    pub enable: Option<bool>,
+    /// Systemd targets listed in `[Install] WantedBy=`.  Defaults to
+    /// `["multi-user.target"]`.
+    pub wanted_by: Option<Vec<String>>,
+    /// Units that must be started before this one (`After=`).
+    pub after: Option<Vec<String>>,
+    /// Units this one requires (`Requires=`).
+    pub requires: Option<Vec<String>>,
+    /// Units this one wants (`Wants=`).
+    pub wants: Option<Vec<String>>,
+}
+
+impl ServiceSettings {
+    /// The service control manager name, falling back to the table key.
+    pub fn service_name<'a>(&'a self, key: &'a str) -> &'a str {
+        self.name.as_deref().unwrap_or(key)
+    }
+
+    /// The localizable display name, falling back to the service name.
+    pub fn service_display_name<'a>(&'a self, key: &'a str) -> &'a str {
+        self.display_name
+            .as_deref()
+            .unwrap_or_else(|| self.service_name(key))
+    }
+
+    /// The configured start type, with its default.
+    pub fn start_type(&self) -> ServiceStartType {
+        self.start.unwrap_or(ServiceStartType::Auto)
+    }
+
+    /// The configured process model, with its default.
+    pub fn kind(&self) -> ServiceKind {
+        self.kind.unwrap_or(ServiceKind::OwnProcess)
+    }
+
+    /// The configured error control, with its default.
+    pub fn error_control(&self) -> ServiceErrorControl {
+        self.error_control.unwrap_or(ServiceErrorControl::Normal)
+    }
+
+    /// Whether the service may interact with the desktop.
+    pub fn interactive(&self) -> bool {
+        self.interactive.unwrap_or(false)
+    }
+
+    /// Whether a service install failure fails the whole installation.
+    pub fn vital(&self) -> bool {
+        self.vital.unwrap_or(true)
+    }
+
+    /// Whether installer actions wait for the service to settle.
+    pub fn wait(&self) -> bool {
+        self.wait.unwrap_or(true)
+    }
+
+    /// Whether the service is started during installation.
+    pub fn start_on_install(&self) -> bool {
+        self.start_on_install.unwrap_or(true)
+    }
+
+    /// Whether a running service is stopped during installation.
+    pub fn stop_on_install(&self) -> bool {
+        self.stop_on_install.unwrap_or(true)
+    }
+
+    /// Whether the service is started during uninstallation.
+    pub fn start_on_uninstall(&self) -> bool {
+        self.start_on_uninstall.unwrap_or(false)
+    }
+
+    /// Whether the service is stopped during uninstallation.
+    pub fn stop_on_uninstall(&self) -> bool {
+        self.stop_on_uninstall.unwrap_or(true)
+    }
+
+    /// Whether the service is deleted during installation.
+    pub fn remove_on_install(&self) -> bool {
+        self.remove_on_install.unwrap_or(false)
+    }
+
+    /// Whether the service is deleted during uninstallation.
+    pub fn remove_on_uninstall(&self) -> bool {
+        self.remove_on_uninstall.unwrap_or(true)
+    }
+
+    /// The `ServiceType` bit flags of the MSI `ServiceInstall` table.
+    pub fn service_type_flags(&self) -> i32 {
+        let process_type = match self.kind() {
+            ServiceKind::OwnProcess => 0x10,
+            ServiceKind::ShareProcess => 0x20,
+        };
+        process_type + if self.interactive() { 0x100 } else { 0 }
+    }
+
+    /// The `StartType` value of the MSI `ServiceInstall` table.
+    pub fn start_type_value(&self) -> i32 {
+        match self.start_type() {
+            ServiceStartType::Auto => 2,
+            ServiceStartType::Demand => 3,
+            ServiceStartType::Disabled => 4,
+        }
+    }
+
+    /// The `ErrorControl` value of the MSI `ServiceInstall` table, including
+    /// `msidbServiceInstallErrorControlVital` when the install is vital.
+    pub fn error_control_value(&self) -> i32 {
+        let error_control = match self.error_control() {
+            ServiceErrorControl::Ignore => 0,
+            ServiceErrorControl::Normal => 1,
+            ServiceErrorControl::Critical => 3,
+        };
+        if self.vital() {
+            error_control | 0x08000
+        } else {
+            error_control
+        }
+    }
+
+    /// The `Event` bit field of the MSI `ServiceControl` table.
+    pub fn service_control_event(&self) -> i32 {
+        let mut event = 0;
+        if self.start_on_install() {
+            event |= 0x001; // msidbServiceControlEventStart
+        }
+        if self.stop_on_install() {
+            event |= 0x002; // msidbServiceControlEventStop
+        }
+        if self.remove_on_install() {
+            event |= 0x008; // msidbServiceControlEventDelete
+        }
+        if self.start_on_uninstall() {
+            event |= 0x010; // msidbServiceControlEventUninstallStart
+        }
+        if self.stop_on_uninstall() {
+            event |= 0x020; // msidbServiceControlEventUninstallStop
+        }
+        if self.remove_on_uninstall() {
+            event |= 0x080; // msidbServiceControlEventUninstallDelete
+        }
+        event
+    }
+
+    /// The `Start` value of the WiX `ServiceControl` element, or `None` when
+    /// the service is never started by the installer.
+    pub fn wix_control_start(&self) -> Option<&'static str> {
+        match (self.start_on_install(), self.start_on_uninstall()) {
+            (true, true) => Some("both"),
+            (true, false) => Some("install"),
+            (false, true) => Some("uninstall"),
+            (false, false) => None,
+        }
+    }
+
+    /// The `Stop` value of the WiX `ServiceControl` element, or `None` when
+    /// the service is never stopped by the installer.
+    pub fn wix_control_stop(&self) -> Option<&'static str> {
+        match (self.stop_on_install(), self.stop_on_uninstall()) {
+            (true, true) => Some("both"),
+            (true, false) => Some("install"),
+            (false, true) => Some("uninstall"),
+            (false, false) => None,
+        }
+    }
+
+    /// The `Remove` value of the WiX `ServiceControl` element, or `None`
+    /// when the service is never deleted by the installer.
+    pub fn wix_control_remove(&self) -> Option<&'static str> {
+        match (self.remove_on_install(), self.remove_on_uninstall()) {
+            (true, true) => Some("both"),
+            (true, false) => Some("install"),
+            (false, true) => Some("uninstall"),
+            (false, false) => None,
+        }
+    }
+
+    /// The WiX `Type` value of the `ServiceInstall` element.
+    pub fn wix_service_type(&self) -> &'static str {
+        match self.kind() {
+            ServiceKind::OwnProcess => "ownProcess",
+            ServiceKind::ShareProcess => "shareProcess",
+        }
+    }
+
+    /// The WiX `Start` value of the `ServiceInstall` element.
+    pub fn wix_start_type(&self) -> &'static str {
+        match self.start_type() {
+            ServiceStartType::Auto => "auto",
+            ServiceStartType::Demand => "demand",
+            ServiceStartType::Disabled => "disabled",
+        }
+    }
+
+    /// The WiX `ErrorControl` value of the `ServiceInstall` element.
+    pub fn wix_error_control(&self) -> &'static str {
+        match self.error_control() {
+            ServiceErrorControl::Ignore => "ignore",
+            ServiceErrorControl::Normal => "normal",
+            ServiceErrorControl::Critical => "critical",
+        }
+    }
+
+    // Linux (systemd) settings:
+
+    /// The configured `Restart=` policy, with its default.
+    pub fn systemd_restart(&self) -> ServiceRestart {
+        self.restart.unwrap_or(ServiceRestart::No)
+    }
+
+    /// Whether the unit is enabled at install time.
+    pub fn systemd_enable(&self) -> bool {
+        self.enable
+            .unwrap_or(self.start_type() == ServiceStartType::Auto)
+    }
+
+    /// The targets listed in `[Install] WantedBy=`.
+    pub fn systemd_wanted_by(&self) -> Vec<&str> {
+        match self.wanted_by.as_ref() {
+            Some(targets) => targets.iter().map(String::as_str).collect(),
+            None => vec!["multi-user.target"],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BundleSettings {
@@ -230,6 +591,10 @@ struct BundleSettings {
     /// Android-only packaging configuration.
     #[serde(default)]
     android: AndroidSettings,
+    /// Services installed by this bundle, keyed by a local identifier.  The
+    /// `msi` and `wxsmsi` formats install them as Windows services and `deb`
+    /// as systemd units.
+    services: Option<HashMap<String, ServiceSettings>>,
     /// The executables shipped in this bundle.  The main executable is
     /// always part of the bundle; the remaining entries are shipped next to
     /// it.  When `--bin` is not given, the first entry is the main
@@ -784,6 +1149,39 @@ impl Settings {
             .collect()
     }
 
+    /// Services installed by this bundle, keyed by a local identifier.  The
+    /// `msi` and `wxsmsi` formats install them as Windows services, `deb` as
+    /// systemd units.
+    pub fn services(&self) -> Option<&HashMap<String, ServiceSettings>> {
+        self.bundle_settings.services.as_ref()
+    }
+
+    /// The file name (including `.exe` for Windows package types) of the
+    /// bundled executable that hosts `service`.
+    pub fn service_executable(&self, service: &ServiceSettings) -> crate::Result<String> {
+        let Some(binary) = service.binary.as_deref() else {
+            return Ok(self.binary_name.clone());
+        };
+        let primary = self
+            .binary_name
+            .strip_suffix(".exe")
+            .unwrap_or(&self.binary_name);
+        if binary == primary || binary == self.binary_name {
+            return Ok(self.binary_name.clone());
+        }
+        if let Some(additional) = self
+            .executables
+            .iter()
+            .find(|candidate| candidate.name == binary || candidate.file_name == binary)
+        {
+            return Ok(additional.file_name.clone());
+        }
+        anyhow::bail!(
+            "The service binary `{binary}` is not part of this bundle; add it with \
+             `bins = [\"{binary}\"]`"
+        );
+    }
+
     pub fn features(&self) -> Option<&str> {
         match self.features {
             Some(ref features) => Some(features.as_str()),
@@ -1190,7 +1588,7 @@ impl Iterator for ResourcePaths<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppCategory, BundleSettings};
+    use super::{AppCategory, BundleSettings, ServiceErrorControl, ServiceKind, ServiceSettings, ServiceStartType};
     use crate::bundle::localization::DesktopKeywords;
     use std::path::PathBuf;
 
@@ -1516,5 +1914,113 @@ mod tests {
         );
         // Binaries without their own table are shipped without an entry point.
         assert!(!bins.contains_key("multibin-helper"));
+    }
+
+    #[test]
+    fn parse_services() {
+        let toml_str = r#"
+            identifier = "com.example.acme"
+            bins = ["acme", "acmed"]
+
+            [services.acme_worker]
+            display_name = "Acme Worker"
+            description = "Processes Acme jobs"
+            binary = "acmed"
+            start = "demand"
+            type = "shareProcess"
+            error_control = "critical"
+            arguments = "--service"
+            dependencies = ["RpcSs", "+LoadOrderGroup"]
+            load_order_group = "System"
+            account = ".\\svc"
+            vital = false
+            stop_on_uninstall = false
+
+            # Linux (systemd) settings
+            restart = "on-failure"
+            enable = true
+            wanted_by = ["multi-user.target"]
+            after = ["network.target"]
+            requires = ["postgresql.service"]
+        "#;
+        let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
+        let services = bundle.services.unwrap();
+        let service = services.get("acme_worker").unwrap();
+
+        // The table key doubles as the service name.
+        assert_eq!(service.service_name("acme_worker"), "acme_worker");
+        assert_eq!(
+            service.service_display_name("acme_worker"),
+            "Acme Worker"
+        );
+        assert_eq!(service.binary.as_deref(), Some("acmed"));
+        assert_eq!(service.start_type(), ServiceStartType::Demand);
+        assert_eq!(service.kind(), ServiceKind::ShareProcess);
+        assert_eq!(service.error_control(), ServiceErrorControl::Critical);
+        assert_eq!(service.account.as_deref(), Some(".\\svc"));
+        assert!(!service.vital());
+        assert!(!service.stop_on_uninstall());
+
+        // MSI `ServiceInstall` values.
+        assert_eq!(service.service_type_flags(), 0x20);
+        assert_eq!(service.start_type_value(), 3);
+        // Not vital, so `msidbServiceInstallErrorControlVital` is absent.
+        assert_eq!(service.error_control_value(), 3);
+
+        // start on install, stop on install, delete on uninstall; the
+        // uninstall stop was turned off above.
+        assert_eq!(
+            service.service_control_event(),
+            0x001 | 0x002 | 0x080
+        );
+
+        // WiX element values.
+        assert_eq!(service.wix_service_type(), "shareProcess");
+        assert_eq!(service.wix_start_type(), "demand");
+        assert_eq!(service.wix_error_control(), "critical");
+        assert_eq!(service.wix_control_start(), Some("install"));
+        assert_eq!(service.wix_control_stop(), Some("install"));
+        assert_eq!(service.wix_control_remove(), Some("uninstall"));
+
+        // Linux (systemd) values.
+        assert_eq!(
+            service.systemd_restart(),
+            super::ServiceRestart::OnFailure
+        );
+        assert!(service.systemd_enable());
+        assert_eq!(service.systemd_wanted_by(), vec!["multi-user.target"]);
+        assert_eq!(
+            service.after.as_deref().unwrap()[0],
+            "network.target"
+        );
+        assert_eq!(service.requires.as_deref().unwrap()[0], "postgresql.service");
+    }
+
+    #[test]
+    fn service_defaults_match_the_common_case() {
+        let service = ServiceSettings::default();
+        // Own process, auto start, normal error control, vital install.
+        assert_eq!(service.service_type_flags(), 0x10);
+        assert_eq!(service.start_type_value(), 2);
+        assert_eq!(service.error_control_value(), 1 | 0x08000);
+        // Start and stop on install, stop and remove on uninstall.
+        assert_eq!(
+            service.service_control_event(),
+            0x001 | 0x002 | 0x020 | 0x080
+        );
+        assert_eq!(service.wix_control_start(), Some("install"));
+        assert_eq!(service.wix_control_stop(), Some("both"));
+        assert_eq!(service.wix_control_remove(), Some("uninstall"));
+        assert!(service.wait());
+        assert!(service.start_on_install());
+        assert!(!service.start_on_uninstall());
+        assert!(!service.remove_on_install());
+        assert!(service.remove_on_uninstall());
+
+        // systemd defaults: no restart, enabled only for `start = "auto"`,
+        // and the conventional `multi-user.target` install target.
+        assert_eq!(service.systemd_restart(), super::ServiceRestart::No);
+        assert!(service.systemd_enable());
+        assert_eq!(service.systemd_wanted_by(), vec!["multi-user.target"]);
     }
 }

@@ -33,3 +33,20 @@ name = "MultiBin Tool"
 short_description = "The MultiBin tool"
 
 # `multibin-helper` ships without an entry point of its own.
+
+# A service hosted by a non-GUI executable: this exercises the component
+# binding as well as the service tables in both Windows formats.
+[package.metadata.bundle.services.multibin_worker]
+name = "multibin-worker"
+display_name = "MultiBin Worker"
+description = "The MultiBin worker"
+binary = "multibin-helper"
+start = "auto"
+arguments = "--service"
+dependencies = ["RpcSs", "+LoadOrderGroup"]
+
+# Linux (systemd) settings: the same service definition also becomes a unit
+# in the `deb` package.
+restart = "on-failure"
+after = ["network.target"]
+wanted_by = ["multi-user.target"]

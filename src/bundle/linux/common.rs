@@ -38,11 +38,27 @@ pub fn create_tar_from_dir<P: AsRef<Path>, W: Write>(src_dir: P, dest_file: W) -
             tar_builder.append_dir(dest_path, src_path)?;
         } else {
             let mut src_file = File::open(src_path)?;
-            tar_builder.append_file(dest_path, &mut src_file)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&src_file.metadata()?);
+            if is_maintainer_script(dest_path) {
+                // Debian requires maintainer scripts to be executable, and the
+                // mode must not depend on the platform packaging runs on.
+                header.set_mode(0o755);
+            }
+            tar_builder.append_data(&mut header, dest_path, &mut src_file)?;
         }
     }
     let dest_file = tar_builder.into_inner()?;
     Ok(dest_file)
+}
+
+/// Debian maintainer scripts, which the package manager requires to be
+/// executable inside the archive.
+fn is_maintainer_script(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("preinst" | "postinst" | "prerm" | "postrm")
+    )
 }
 
 /// Create an empty file at the given path, creating any parent directories as
@@ -95,6 +111,34 @@ mod tests {
 
         assert!(tar_gz_file.exists());
         assert!(tar_gz_file.metadata().unwrap().len() > 0);
+    }
+
+    #[test]
+    fn maintainer_scripts_are_executable_in_the_archive() {
+        let temp_dir = tempdir().unwrap();
+        let control = temp_dir.path().join("control");
+        std::fs::create_dir(&control).unwrap();
+        File::create(control.join("postinst"))
+            .unwrap()
+            .write_all(b"#!/bin/sh\n")
+            .unwrap();
+        File::create(control.join("control"))
+            .unwrap()
+            .write_all(b"Package: example\n")
+            .unwrap();
+
+        let archive = create_tar_from_dir(&control, Vec::new()).unwrap();
+        let mut reader = tar::Archive::new(std::io::Cursor::new(archive));
+        let mut modes = std::collections::HashMap::new();
+        for entry in reader.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().to_string();
+            modes.insert(path, entry.header().mode().unwrap());
+        }
+        // Debian requires maintainer scripts to be executable, whatever
+        // platform the package was built on.
+        assert_eq!(modes.get("postinst"), Some(&0o755));
+        assert!(modes.contains_key("control"));
     }
 
     #[test]

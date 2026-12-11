@@ -228,6 +228,87 @@ These settings are used only when bundling `deb` packages.
   libraries) that this package depends on to be installed.  If present, this
   forms the `Depends:` field of the `deb` package control file.
 
+### Services
+
+`[package.metadata.bundle.services.<key>]` declares a service that the installer manages.
+`<key>` is a local identifier used to generate installer row, element and unit file names,
+and is also the default service name.  The `msi` and `wxsmsi` formats install it as a
+**Windows service**, the `deb` format as a **systemd unit**.  The remaining formats cannot
+install services (`osx`, `dmg`, `appimage`, `exe`, `ios`, `ipa`, `apk`) and print a warning
+instead.
+
+Fields shared by both platforms:
+
+* `name`: [OPTIONAL] Service name (Service Control Manager name, or systemd unit name).
+  Defaults to `<key>`.  Windows rejects `/` and `\`; systemd unit names may only contain
+  letters, digits and `:_.-@`.
+* `display_name`: [OPTIONAL] Name shown in service management UIs.  Defaults to `name`.
+* `description`: [OPTIONAL] Service description (`Description=` in the unit).
+* `binary`: [OPTIONAL] The bundled executable that hosts the service; must name the main
+  executable or an entry of `bins`.  Defaults to the main executable.
+* `arguments`: [OPTIONAL] Command-line arguments passed to the service executable.
+* `account`: [OPTIONAL] Account the service runs as: `"LocalSystem"` or `".\\USER"` on
+  Windows, the `User=` of the unit on Linux.
+* `start`: [OPTIONAL] `"auto"` (default), `"demand"` or `"disabled"`.
+* `start_on_install`, `stop_on_uninstall`, `remove_on_uninstall`: [OPTIONAL] What the
+  installer does with the service.  All three default to `true`.
+
+Windows-only fields (`msi` and `wxsmsi`):
+
+* `type`: [OPTIONAL] `"ownProcess"` (default) or `"shareProcess"`.
+* `error_control`: [OPTIONAL] `"ignore"`, `"normal"` (default) or `"critical"`.
+* `password`: [OPTIONAL] Password for `account`.
+* `dependencies`: [OPTIONAL] Services, or load-order groups when prefixed with `+`, that must
+  start before this service.
+* `load_order_group`: [OPTIONAL] Load-order group the service belongs to.
+* `interactive`: [OPTIONAL] Whether the service may interact with the desktop.  Defaults to
+  `false`.
+* `vital`: [OPTIONAL] Fail the installation when the service cannot be created.  Defaults to
+  `true`.
+* `wait`: [OPTIONAL] Wait for the service to reach the requested state.  Defaults to `true`.
+* `stop_on_install`, `start_on_uninstall`, `remove_on_install`: [OPTIONAL] More installer
+  actions.  `stop_on_install` defaults to `true`; `start_on_uninstall` and
+  `remove_on_install` default to `false`.
+
+Linux-only fields (`deb`, systemd):
+
+* `restart`: [OPTIONAL] `Restart=` policy: `"no"` (default), `"on-success"`,
+  `"on-failure"`, `"on-abnormal"`, `"on-abort"`, `"on-watchdog"` or `"always"`.
+* `enable`: [OPTIONAL] Whether the unit is enabled at install time.  Defaults to `true` when
+  `start` is `"auto"`.
+* `wanted_by`: [OPTIONAL] `[Install] WantedBy=` targets.  Defaults to
+  `["multi-user.target"]`.
+* `after`, `requires`, `wants`: [OPTIONAL] `After=`, `Requires=` and `Wants=` unit lists.
+
+One definition covers both platforms:
+
+```toml
+[[bin]]
+name = "acme"
+path = "src/bin/acme.rs"
+
+[[bin]]
+name = "acmed"
+path = "src/bin/acmed.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.acme"
+bins = ["acme", "acmed"]
+
+[package.metadata.bundle.services.acme_worker]
+name = "acme-worker"
+display_name = "Acme Worker"
+description = "Processes Acme jobs"
+binary = "acmed"
+start = "auto"
+arguments = "--service"
+restart = "on-failure"      # Linux only
+dependencies = ["RpcSs"]    # Windows only
+```
+
+The `deb` package then contains `usr/lib/systemd/system/acme-worker.service` plus `postinst`,
+`prerm` and `postrm` scripts that daemon-reload, enable, start, stop and remove the unit.
+
 ### Multiple executables and GUI applications
 
 `bins` lists every executable that ships in the bundle.  They are copied next to each other

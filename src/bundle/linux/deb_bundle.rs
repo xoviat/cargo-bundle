@@ -22,7 +22,8 @@ use crate::bundle::{
     Settings, common,
     linux::{
         DesktopFileOptions, create_file_with_data, generate_desktop_files, generate_icon_files,
-        generate_md5sum, install_icon_files, tar_and_gzip_dir, total_dir_size,
+        generate_md5sum, render_maintainer_scripts, generate_unit_files, install_icon_files,
+        tar_and_gzip_dir, total_dir_size,
     },
 };
 use anyhow::Context;
@@ -81,11 +82,22 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     }
     generate_desktop_files(settings, &data_dir, &DesktopFileOptions::default())
         .with_context(|| "Failed to create desktop file")?;
+    generate_unit_files(settings, &data_dir).with_context(|| "Failed to create systemd units")?;
 
     // Generate control files.
     let control_dir = package_dir.join("control");
     generate_control_file(settings, arch, &control_dir, &data_dir)
         .with_context(|| "Failed to create control file")?;
+    let maintainer_scripts = render_maintainer_scripts(settings)
+        .with_context(|| "Failed to create maintainer scripts")?;
+    for (name, contents) in maintainer_scripts {
+        let path = control_dir.join(&name);
+        let mut file = common::create_file(&path)
+            .with_context(|| format!("Failed to create maintainer script {name}"))?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("Failed to write maintainer script {name}"))?;
+        file.flush()?;
+    }
     generate_md5sums(&control_dir, &data_dir).with_context(|| "Failed to create md5sums file")?;
 
     // Generate `debian-binary` file; see

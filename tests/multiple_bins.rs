@@ -73,6 +73,43 @@ fn deb_ships_every_executable_and_only_gui_entry_points() {
         "non-GUI executable multibin-helper must not get a .desktop file"
     );
 
+    // The same service definition that the Windows formats turn into
+    // `ServiceInstall` rows becomes a systemd unit here.
+    let unit_path = package_dir.join("data/usr/lib/systemd/system/multibin-worker.service");
+    let unit = fs::read_to_string(&unit_path)
+        .unwrap_or_else(|error| panic!("systemd unit missing at {unit_path:?}: {error}"));
+    assert!(unit.contains("[Unit]\n"), "{unit}");
+    assert!(unit.contains("Description=The MultiBin worker\n"), "{unit}");
+    assert!(unit.contains("After=network.target\n"), "{unit}");
+    assert!(
+        unit.contains("ExecStart=/usr/bin/multibin-helper --service\n"),
+        "{unit}"
+    );
+    assert!(unit.contains("Restart=on-failure\n"), "{unit}");
+    assert!(unit.contains("WantedBy=multi-user.target\n"), "{unit}");
+
+    // The package enables, starts, stops and removes the unit.
+    let postinst = fs::read_to_string(package_dir.join("control/postinst")).unwrap();
+    assert!(postinst.starts_with("#!/bin/sh\n"), "{postinst}");
+    assert!(
+        postinst.contains("systemctl enable multibin-worker.service"),
+        "{postinst}"
+    );
+    assert!(
+        postinst.contains("systemctl start multibin-worker.service"),
+        "{postinst}"
+    );
+    let prerm = fs::read_to_string(package_dir.join("control/prerm")).unwrap();
+    assert!(
+        prerm.contains("systemctl stop multibin-worker.service"),
+        "{prerm}"
+    );
+    let postrm = fs::read_to_string(package_dir.join("control/postrm")).unwrap();
+    assert!(
+        postrm.contains("systemctl disable multibin-worker.service"),
+        "{postrm}"
+    );
+
     // Each entry points at its own executable and name.
     let tool_entry = fs::read_to_string(
         package_dir.join("data/usr/share/applications/multibin-tool.desktop"),

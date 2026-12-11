@@ -1,5 +1,5 @@
 use super::common;
-use super::settings::{Executable, Settings};
+use super::settings::{Executable, ServiceSettings, Settings};
 use super::signing;
 use anyhow::Context;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -70,8 +70,8 @@ struct CabinetInfo {
 }
 
 // Info about a component that exists only to give one bundled executable its
-// own key path.  A shortcut's component must use the executable as its key
-// path, and several executables can share a directory.
+// own key path.  A component must be the key path of the executable that
+// hosts a Windows service, and several executables can share a directory.
 struct ExtraComponentInfo {
     // The database key for the Component.
     key: String,
@@ -79,6 +79,19 @@ struct ExtraComponentInfo {
     directory_key: String,
     // The file name of the component's key path, as its `File` table key.
     key_path: String,
+}
+
+// A Windows service, bound to the component whose key path is the executable
+// that hosts it.
+struct ServiceBinding {
+    // The local `[package.metadata.bundle.services.<key>]` key.
+    key: String,
+    // The primary key of the `ServiceInstall` and `ServiceControl` rows.
+    id: String,
+    // The service configuration from the bundle manifest.
+    service: ServiceSettings,
+    // The database key of the component hosting the service executable.
+    component: String,
 }
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
@@ -103,7 +116,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     let directories = collect_directory_info(settings, &mut resources)
         .with_context(|| "Failed to collect resource directory information")?;
     let bindings = collect_component_bindings(settings, &mut resources, &directories)
-        .with_context(|| "Failed to assign components to executables")?;
+        .with_context(|| "Failed to assign components to executables and services")?;
     let gui_executables = settings.gui_executables();
     let cabinets = divide_resources_into_cabinets(resources);
     generate_resource_cabinets(&mut package, &cabinets)
@@ -125,14 +138,24 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     create_media_table(&mut package, &cabinets)
         .with_context(|| "Failed to generate Media table")?;
     create_file_table(&mut package, &cabinets).with_context(|| "Failed to generate File table")?;
+    if !bindings.services.is_empty() {
+        create_service_install_table(&mut package, &bindings.services)
+            .with_context(|| "Failed to generate ServiceInstall table")?;
+        create_service_control_table(&mut package, &bindings.services)
+            .with_context(|| "Failed to generate ServiceControl table")?;
+    }
     if !gui_executables.is_empty() {
         create_shortcut_table(&mut package, settings, &gui_executables, &bindings)
             .with_context(|| "Failed to generate Shortcut table")?;
         create_create_folder_table(&mut package, &gui_executables, &bindings)
             .with_context(|| "Failed to generate CreateFolder table")?;
     }
-    create_install_execute_sequence_table(&mut package, !gui_executables.is_empty())
-        .with_context(|| "Failed to generate InstallExecuteSequence table")?;
+    create_install_execute_sequence_table(
+        &mut package,
+        !bindings.services.is_empty(),
+        !gui_executables.is_empty(),
+    )
+    .with_context(|| "Failed to generate InstallExecuteSequence table")?;
     create_install_ui_sequence_table(&mut package, &cabinets)
         .with_context(|| "Failed to generate InstallUISequence table")?;
     create_dialog_table(&mut package, &cabinets)
@@ -392,8 +415,12 @@ fn collect_directory_info(
 }
 
 // Component assignments for the executables that need one of their own:
-// GUI executables, whose shortcuts are tied to the component.
+// GUI executables, whose shortcuts are tied to the component, and the
+// executables that host Windows services, because `ServiceInstall.Component_`
+// must be the key path of the service executable.
 struct ComponentBindings {
+    // The Windows services bound to the component of their executable.
+    services: Vec<ServiceBinding>,
     // Components created for individual executables.
     extras: Vec<ExtraComponentInfo>,
     // The component key of every executable that has one of its own.
@@ -408,6 +435,7 @@ fn collect_component_bindings(
     directories: &[DirectoryInfo],
 ) -> crate::Result<ComponentBindings> {
     let mut bindings = ComponentBindings {
+        services: Vec::new(),
         extras: Vec::new(),
         executables: HashMap::new(),
         file_keys: HashMap::new(),
@@ -424,9 +452,15 @@ fn collect_component_bindings(
             .file_keys
             .insert(executable.file_name().to_string(), file_key);
     }
+    let mut service_hosts = Vec::<String>::new();
+    if let Some(services) = settings.services() {
+        for service in services.values() {
+            service_hosts.push(settings.service_executable(service)?);
+        }
+    }
     for executable in settings.executables() {
         let file_name = executable.file_name();
-        if !executable.is_gui() {
+        if !executable.is_gui() && !service_hosts.iter().any(|host| host == file_name) {
             continue;
         }
         let component =
@@ -434,6 +468,32 @@ fn collect_component_bindings(
         bindings
             .executables
             .insert(file_name.to_string(), component);
+    }
+    for (index, (key, service)) in settings.services().into_iter().flatten().enumerate() {
+        let service_name = service.service_name(key);
+        if service_name.contains('/') || service_name.contains('\\') {
+            anyhow::bail!(
+                "Invalid service name `{service_name}`: `/` and `\\` are not allowed in service \
+                 names",
+            );
+        }
+        let executable = settings.service_executable(service)?;
+        let component = bindings
+            .executables
+            .get(&executable)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Executable `{executable}` has no component"))?;
+        let sanitized_name: String = service_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(48)
+            .collect();
+        bindings.services.push(ServiceBinding {
+            id: format!("Svc{index}_{sanitized_name}"),
+            key: key.clone(),
+            service: service.clone(),
+            component,
+        });
     }
     Ok(bindings)
 }
@@ -885,6 +945,108 @@ fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::
     Ok(())
 }
 
+// Creates and populates the `ServiceInstall` database table, with one entry
+// for each configured Windows service.
+fn create_service_install_table(
+    package: &mut Package,
+    bindings: &[ServiceBinding],
+) -> crate::Result<()> {
+    package.create_table(
+        "ServiceInstall",
+        vec![
+            msi::Column::build("ServiceInstall").primary_key().id_string(72),
+            msi::Column::build("Name").formatted_string(256),
+            msi::Column::build("DisplayName")
+                .nullable()
+                .formatted_string(256),
+            msi::Column::build("ServiceType").int32(),
+            msi::Column::build("StartType").int32(),
+            msi::Column::build("ErrorControl").int32(),
+            msi::Column::build("LoadOrderGroup")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("Dependencies")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("StartName").nullable().formatted_string(255),
+            msi::Column::build("Password").nullable().formatted_string(255),
+            msi::Column::build("Arguments").nullable().formatted_string(255),
+            msi::Column::build("Component_")
+                .foreign_key("Component", 1)
+                .id_string(72),
+            msi::Column::build("Description")
+                .nullable()
+                .formatted_string(255),
+        ],
+    )?;
+    let mut rows = Vec::new();
+    for binding in bindings {
+        let service = &binding.service;
+        // Dependency lists are separated by nulls, which the IDT format
+        // writes as `[~]`, and terminated by an extra empty entry.
+        let dependencies = service
+            .dependencies
+            .as_ref()
+            .filter(|dependencies| !dependencies.is_empty())
+            .map(|dependencies| format!("{}[~][~]", dependencies.join("[~]")));
+        rows.push(vec![
+            msi::Value::Str(binding.id.clone()),
+            msi::Value::Str(service.service_name(&binding.key).to_string()),
+            msi::Value::Str(service.service_display_name(&binding.key).to_string()),
+            msi::Value::Int(service.service_type_flags()),
+            msi::Value::Int(service.start_type_value()),
+            msi::Value::Int(service.error_control_value()),
+            optional_string(service.load_order_group.as_deref()),
+            optional_string(dependencies.as_deref()),
+            optional_string(service.account.as_deref()),
+            optional_string(service.password.as_deref()),
+            optional_string(service.arguments.as_deref()),
+            msi::Value::Str(binding.component.clone()),
+            optional_string(service.description.as_deref()),
+        ]);
+    }
+    package.insert_rows(msi::Insert::into("ServiceInstall").rows(rows))?;
+    Ok(())
+}
+
+// Creates and populates the `ServiceControl` database table, which decides
+// when the installer starts, stops and deletes each service.
+fn create_service_control_table(
+    package: &mut Package,
+    bindings: &[ServiceBinding],
+) -> crate::Result<()> {
+    package.create_table(
+        "ServiceControl",
+        vec![
+            msi::Column::build("ServiceControl")
+                .primary_key()
+                .id_string(72),
+            msi::Column::build("Name").formatted_string(256),
+            msi::Column::build("Event").int16(),
+            msi::Column::build("Arguments")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("Wait").nullable().int16(),
+            msi::Column::build("Component_")
+                .foreign_key("Component", 1)
+                .id_string(72),
+        ],
+    )?;
+    let mut rows = Vec::new();
+    for binding in bindings {
+        let service = &binding.service;
+        rows.push(vec![
+            msi::Value::Str(format!("{}_Control", binding.id)),
+            msi::Value::Str(service.service_name(&binding.key).to_string()),
+            msi::Value::Int(service.service_control_event()),
+            msi::Value::Null, // Arguments
+            msi::Value::Int(if service.wait() { 1 } else { 0 }),
+            msi::Value::Str(binding.component.clone()),
+        ]);
+    }
+    package.insert_rows(msi::Insert::into("ServiceControl").rows(rows))?;
+    Ok(())
+}
 
 // Creates and populates the `Shortcut` database table, with a Start Menu and
 // a Desktop shortcut for every GUI executable.
@@ -1048,6 +1210,7 @@ fn shortcut_file_name(display_name: &str, fallback: &str) -> String {
 
 fn create_install_execute_sequence_table(
     package: &mut Package,
+    has_services: bool,
     has_shortcuts: bool,
 ) -> crate::Result<()> {
     package.create_table(
@@ -1128,6 +1291,12 @@ fn create_install_execute_sequence_table(
     if has_shortcuts {
         actions.push(("RemoveShortcuts", "", 3200));
         actions.push(("CreateShortcuts", "", 4500));
+    }
+    if has_services {
+        actions.push(("StopServices", "VersionNT", 1900));
+        actions.push(("DeleteServices", "VersionNT", 2000));
+        actions.push(("InstallServices", "VersionNT", 5800));
+        actions.push(("StartServices", "VersionNT", 5900));
     }
     for action in actions {
         rows.push(vec![
@@ -1620,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn msi_installs_executables_and_gui_shortcuts() {
+    fn msi_installs_executables_gui_shortcuts_and_services() {
         let settings = fixture_settings("msi");
         let paths = bundle_project(&settings).unwrap();
         let msi_path = paths.first().expect("expected an MSI bundle");
@@ -1690,10 +1859,61 @@ mod tests {
         let created = column(&mut package, "CreateFolder", 0);
         assert!(created.iter().any(|entry| entry == "ProgramMenuDir"));
 
-        // The standard actions that create and remove shortcuts are
-        // sequenced.
+        // The service is installed with the values from the manifest.
+        assert!(package.has_table("ServiceInstall"));
+        assert!(package.has_table("ServiceControl"));
+        let service_rows: Vec<_> = package
+            .select_rows(msi::Select::table("ServiceInstall"))
+            .unwrap()
+            .collect();
+        assert_eq!(service_rows.len(), 1);
+        let service = &service_rows[0];
+        assert_eq!(cell(service, 1), "multibin-worker");
+        assert_eq!(cell(service, 2), "MultiBin Worker");
+        assert_eq!(int_cell(service, 3), 0x10, "ownProcess");
+        assert_eq!(int_cell(service, 4), 2, "auto start");
+        assert_eq!(int_cell(service, 5), 1 | 0x08000, "normal + vital");
+        assert_eq!(
+            cell(service, 7),
+            "RpcSs[~]+LoadOrderGroup[~][~]",
+            "dependencies"
+        );
+        assert_eq!(cell(service, 10), "--service", "arguments");
+        assert_eq!(cell(service, 12), "The MultiBin worker", "description");
+
+        // The service is bound to the component whose key path is the
+        // executable that hosts it.
+        let component = cell(service, 11);
+        let key_paths = column(&mut package, "Component", 5);
+        let components = column(&mut package, "Component", 0);
+        let index = components
+            .iter()
+            .position(|entry| entry == &component)
+            .unwrap_or_else(|| panic!("component {component} does not exist"));
+        assert_eq!(key_paths[index], "multibin_helper.exe");
+
+        let control_rows: Vec<_> = package
+            .select_rows(msi::Select::table("ServiceControl"))
+            .unwrap()
+            .collect();
+        assert_eq!(control_rows.len(), 1);
+        assert_eq!(cell(&control_rows[0], 1), "multibin-worker");
+        assert_eq!(
+            int_cell(&control_rows[0], 2),
+            0x001 | 0x002 | 0x020 | 0x080,
+            "start and stop on install, stop and remove on uninstall"
+        );
+
+        // The standard actions that process those tables are sequenced.
         let actions = column(&mut package, "InstallExecuteSequence", 0);
-        for action in ["RemoveShortcuts", "CreateShortcuts"] {
+        for action in [
+            "StopServices",
+            "DeleteServices",
+            "InstallServices",
+            "StartServices",
+            "RemoveShortcuts",
+            "CreateShortcuts",
+        ] {
             assert!(
                 actions.iter().any(|entry| entry == action),
                 "{action} missing from the InstallExecuteSequence table"
