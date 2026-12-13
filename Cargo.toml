@@ -45,6 +45,20 @@ cargo-bundle's support for bundling crate examples.
 [package.metadata.bundle.example.hello.osx]
 dmg_background = "examples/hello/dmg-background.svg"
 [workspace]
+# Vendored forks of the crates whose crypto/TLS backend we swapped (see the
+# `[patch.crates-io]` table below).  `default-members` keeps `cargo build`/
+# `cargo test` at the workspace root building only cargo-bundle itself.
+default-members = ["."]
+members = ["apple-codesign", "cryptographic-message-syntax", "x509-certificate"]
+
+# Redirect `apple-codesign`, `cryptographic-message-syntax` and
+# `x509-certificate` — including the copies that `apple-xar`,
+# `apple-flat-package` and cargo-bundle itself pull from crates.io — to the
+# vendored sources in this repository.
+[patch.crates-io]
+apple-codesign = { path = "apple-codesign" }
+cryptographic-message-syntax = { path = "cryptographic-message-syntax" }
+x509-certificate = { path = "x509-certificate" }
 
 [features]
 # Enables Windows Authenticode signing through `osslsigncode`. The vendored
