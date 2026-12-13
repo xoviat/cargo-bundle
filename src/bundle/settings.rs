@@ -768,7 +768,7 @@ fn default_package_types(target_os: &str) -> crate::Result<Vec<PackageType>> {
         "android" => Ok(vec![PackageType::AndroidApk]),
         "ios" => Ok(vec![PackageType::IosBundle]),
         "linux" => Ok(vec![PackageType::Deb, PackageType::AppImage]), // TODO: Do Rpm too, once it's implemented.
-        "windows" => Ok(vec![PackageType::WindowsMsi, PackageType::WindowsBundle]),
+        "windows" => Ok(vec![PackageType::WindowsMsi]),
         os => anyhow::bail!("Native {} bundles not yet supported.", os),
     }
 }
