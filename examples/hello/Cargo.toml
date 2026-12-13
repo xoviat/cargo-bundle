@@ -1,0 +1,30 @@
+[package]
+name = "hello"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example application that displays a blank window"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+[dependencies]
+winit = "0.30.13"
+
+[package.metadata.bundle]
+name = "hello"
+identifier = "io.github.burtonageo.cargo-bundle.hello"
+icon = ["icon.svg", "icon*.png"]
+category = "Utility"
+short_description = "An example of a bundled application"
+long_description = """
+A trivial application that just displays a blank window with
+a title bar.  It serves as an example of an application that
+can be bundled with cargo-bundle, as well as a test-case for
+cargo-bundle's support for bundling crate examples.
+"""
+
+[package.metadata.bundle.osx]
+dmg_background = "dmg-background.svg"

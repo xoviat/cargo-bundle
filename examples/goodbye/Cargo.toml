@@ -1,0 +1,31 @@
+[package]
+name = "goodbye"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example CLI application showing PNG icon bundling"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+[package.metadata.bundle]
+name = "Goodbye"
+identifier = "io.github.burtonageo.cargo-bundle.goodbye"
+icon = ["icon32x32.png", "icon128x128.png"]
+category = "Developer Tool"
+short_description = "An example CLI application showing PNG icon bundling"
+long_description = """
+A simple command-line application that demonstrates bundling a Rust binary
+with PNG icons using cargo-bundle.
+"""
+appimage_metainfo_path = "goodbye.metainfo.xml"
+
+[package.metadata.bundle.linux.localizations.fr]
+Name = "Au revoir"
+Comment = "Une application CLI d'exemple montrant l'empaquetage d'icônes PNG"
+
+[package.metadata.bundle.linux.localizations.de]
+Name = "Auf Wiedersehen"
+Comment = "Eine Beispiel-CLI-Anwendung für das Bündeln von PNG-Symbolen"

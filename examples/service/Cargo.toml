@@ -1,0 +1,36 @@
+[package]
+name = "service-example"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example Windows service used to exercise cargo-bundle's MSI service tables"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.  Windows only -
+# `windows-service` talks to the Windows Service Control Manager.
+[workspace]
+
+[dependencies]
+windows-service = "0.8.1"
+
+[package.metadata.bundle]
+name = "ServiceExample"
+identifier = "io.github.burtonageo.cargo-bundle.service-example"
+category = "Developer Tool"
+short_description = "Example Windows service for cargo-bundle MSI testing"
+long_description = """
+A minimal Windows service used to verify cargo-bundle's MSI service tables
+(ServiceInstall/ServiceControl) and major-upgrade behaviour: the installer
+must stop it before replacing files and start it again afterwards.
+"""
+
+# A service hosted by the main executable.  This becomes a ServiceInstall /
+# ServiceControl row in the generated MSI, so installing (and upgrading) the
+# package must stop and start a real service.
+[package.metadata.bundle.services.example]
+name = "CargoBundleExampleService"
+display_name = "Cargo Bundle Example Service"
+description = "Exercises ServiceInstall, StopServices and StartServices"
+binary = "service-example"
+start = "auto"

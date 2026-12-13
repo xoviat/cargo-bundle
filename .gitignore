@@ -2,6 +2,8 @@
 /.VSCodeCounter
 /.idea/
 /Cargo.lock
+# Standalone example crates resolve their own dependencies.
+/examples/*/Cargo.lock
 target
 .DS_Store
 *.rs.bk

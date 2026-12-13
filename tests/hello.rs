@@ -2,16 +2,21 @@ mod common;
 
 use std::process::Command;
 
+/// The standalone `examples/hello` crate that gets bundled here.
+fn example_dir() -> std::path::PathBuf {
+    common::project_root().join("examples/hello")
+}
+
 #[test]
 #[cfg(target_os = "macos")]
 fn osx() {
     use std::fs;
     common::setup_example_binary("hello");
 
-    let root = common::project_root();
+    let example = example_dir();
     let output = Command::new(common::cargo_bundle_bin())
-        .args(["bundle", "--example", "hello", "--format", "osx"])
-        .current_dir(&root)
+        .args(["bundle", "--format", "osx"])
+        .current_dir(&example)
         .env("CARGO_BUNDLE_SKIP_BUILD", "1")
         .output()
         .expect("Failed to execute cargo-bundle");
@@ -23,7 +28,7 @@ fn osx() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let app_path = root.join("target/debug/examples/bundle/osx/hello.app");
+    let app_path = example.join("target/debug/bundle/osx/hello.app");
     assert!(app_path.exists(), "App bundle not found at {:?}", app_path);
 
     // SVG icon should have been converted to ICNS.
@@ -39,10 +44,10 @@ fn osx() {
 fn deb() {
     common::setup_example_binary("hello");
 
-    let root = common::project_root();
+    let example = example_dir();
     let output = Command::new(common::cargo_bundle_bin())
-        .args(["bundle", "--example", "hello", "--format", "deb"])
-        .current_dir(&root)
+        .args(["bundle", "--format", "deb"])
+        .current_dir(&example)
         .env("CARGO_BUNDLE_SKIP_BUILD", "1")
         .output()
         .expect("Failed to execute cargo-bundle");
@@ -80,13 +85,11 @@ fn deb() {
 fn deb_uses_prebuilt_binary_without_running_cargo_build() {
     common::setup_example_binary("hello");
 
-    let root = common::project_root();
-    let binary = root.join("target/debug/examples/hello");
+    let example = example_dir();
+    let binary = common::executable_path(&example.join("target/debug"), "hello");
     let output = Command::new(common::cargo_bundle_bin())
         .args([
             "bundle",
-            "--example",
-            "hello",
             "--format",
             "deb",
             // This target is valid package metadata, but is not installed on
@@ -96,7 +99,7 @@ fn deb_uses_prebuilt_binary_without_running_cargo_build() {
             "--binary-path",
         ])
         .arg(&binary)
-        .current_dir(&root)
+        .current_dir(&example)
         .output()
         .expect("Failed to execute cargo-bundle");
 

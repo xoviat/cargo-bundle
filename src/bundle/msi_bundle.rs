@@ -1335,6 +1335,7 @@ fn create_create_folder_table(
                 .foreign_key("Directory", 1)
                 .id_string(72),
             msi::Column::build("Component_")
+                .primary_key()
                 .foreign_key("Component", 1)
                 .id_string(72),
         ],
@@ -1614,14 +1615,9 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
     package.create_table(
         "Control",
         vec![
-            msi::Column::build("Dialog_").id_string(72),
-            msi::Column::build("Control")
-                .primary_key()
-                .category(msi::Category::Identifier)
-                .string(50),
-            msi::Column::build("Type")
-                .category(msi::Category::Identifier)
-                .string(20),
+            msi::Column::build("Dialog_").primary_key().id_string(72),
+            msi::Column::build("Control").primary_key().id_string(50),
+            msi::Column::build("Type").id_string(20),
             msi::Column::build("X").range(0, 0x7fff).int16(),
             msi::Column::build("Y").range(0, 0x7fff).int16(),
             msi::Column::build("Width").range(0, 0x7fff).int16(),
@@ -1630,20 +1626,15 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
                 .nullable()
                 .range(-4, 0x7fffffff)
                 .int32(),
-            msi::Column::build("Property")
-                .nullable()
-                .category(msi::Category::Identifier)
-                .string(50),
+            msi::Column::build("Property").nullable().id_string(50),
             msi::Column::build("Text")
                 .nullable()
-                .category(msi::Category::Formatted)
-                .string(0),
-            msi::Column::build("Control_Next")
-                .nullable()
-                .category(msi::Category::Identifier)
-                .string(50),
+                .localizable()
+                .formatted_string(0),
+            msi::Column::build("Control_Next").nullable().id_string(50),
             msi::Column::build("Help")
                 .nullable()
+                .localizable()
                 .category(msi::Category::Text)
                 .string(50),
         ],
@@ -1667,14 +1658,14 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
     let actions: [ControlTableEntry; 38] = [
         ("WelcomeDialog", "WelcomeDescription", "Text", 135, 70, 220, 50, 196611, "", "{\\DefaultFont}This will install [ProductName] on your computer. Click Install to continue or Cancel to exit the installer.", "", ""),
         ("WelcomeDialog", "WelcomeTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}Welcome to the [ProductName] setup wizard", "", ""),
-        ("WelcomeDialog", "WelcomeCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "", ""),
+        ("WelcomeDialog", "WelcomeCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "WelcomeBack", ""),
         //("WelcomeDialog", "WelcomeBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "WelcomeBack", ""),
         ("WelcomeDialog", "WelcomeBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "WelcomeInstall", ""),
         ("WelcomeDialog", "WelcomeBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
         ("WelcomeDialog", "WelcomeInstall", "PushButton", 236, 243, 56, 17, 3, "", "Install", "WelcomeCancel", ""),
         ("RemoveDialog", "RemoveDescription", "Text", 135, 70, 220, 50, 196611, "", "This will remove [ProductName] from your computer. Click Remove to continue or Cancel to exit the uninstaller.", "", ""),
         ("RemoveDialog", "RemoveTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}Uninstall [ProductName]", "", ""),
-        ("RemoveDialog", "RemoveCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "", ""),
+        ("RemoveDialog", "RemoveCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "RemoveBack", ""),
         //("RemoveDialog", "RemoveBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "RemoveBack", ""),
         ("RemoveDialog", "RemoveBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "RemoveRemove", ""),
         ("RemoveDialog", "RemoveBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
@@ -1685,24 +1676,24 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
         ("CancelDialog", "CancelYes", "PushButton", 72, 57, 56, 17, 3, "", "Abort", "CancelNo", ""),
         ("ProgressDialog", "ProgressTitle", "Text", 20, 15, 200, 15, 196611, "", "{\\BoldFont}[Text_Doing] [ProductName]", "", ""),
         //("ProgressDialog", "ProgressBannerBitmap", "Bitmap", 0, 0, 374, 44, 1, "", "[BannerBitmap]", "ProgressBack", ""),
-        ("ProgressDialog", "ProgressCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "", ""),
+        ("ProgressDialog", "ProgressCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "ProgressBack", ""),
         ("ProgressDialog", "ProgressText", "Text", 35, 65, 300, 25, 3, "", "Please wait while [ProductName] is [Text_done]. This may take several minutes.", "", ""),
         ("ProgressDialog", "ProgressActionText", "Text", 70, 105, 265, 15, 3, "", "", "", ""),
         ("ProgressDialog", "ProgressBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "ProgressNext", ""),
-        ("ProgressDialog", "ProgressBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "ProgressNext", ""),
+        ("ProgressDialog", "ProgressBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
         ("ProgressDialog", "ProgressNext", "PushButton", 236, 243, 56, 17, 1, "", "Next", "ProgressCancel", ""),
         ("ProgressDialog", "ProgressBannerLine", "Line", 0, 44, 374, 0, 1, "", "", "", ""),
         ("ProgressDialog", "ProgressProgressBar", "ProgressBar", 35, 125, 300, 10, 65537, "", "Progress done", "", ""),
         ("ProgressDialog", "ProgressStatusLabel", "Text", 35, 105, 35, 10, 3, "", "Status:", "", ""),
         ("ExitDialog", "ExitDescription", "Text", 135, 70, 220, 20, 196611, "", "Click the Finish button to exit the [Text_agent].", "", ""),
         ("ExitDialog", "ExitTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}[ProductName] [Text_action] complete", "", ""),
-        ("ExitDialog", "ExitCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "", ""),
+        ("ExitDialog", "ExitCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "ExitBack", ""),
         //("ExitDialog", "ExitBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "ExitBack", ""),
         ("ExitDialog", "ExitBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "ExitFinish", ""),
         ("ExitDialog", "ExitBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
         ("ExitDialog", "ExitFinish", "PushButton", 236, 243, 56, 17, 3, "", "Finish", "ExitCancel", ""),
         ("FatalErrorDialog", "FatalTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}[ProductName] [Text_agent] ended prematurely", "", ""),
-        ("FatalErrorDialog", "FatalCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "", ""),
+        ("FatalErrorDialog", "FatalCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "FatalBack", ""),
         //("FatalErrorDialog", "FatalBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "FatalBack", ""),
         ("FatalErrorDialog", "FatalBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "FatalFinish", ""),
         ("FatalErrorDialog", "FatalBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
@@ -1753,22 +1744,20 @@ fn create_control_event_table(
     package.create_table(
         "ControlEvent",
         vec![
-            msi::Column::build("Dialog_").id_string(72),
-            msi::Column::build("Control_")
-                .category(msi::Category::Identifier)
-                .string(50),
+            msi::Column::build("Dialog_").primary_key().id_string(72),
+            msi::Column::build("Control_").primary_key().id_string(50),
             msi::Column::build("Event")
-                .category(msi::Category::Formatted)
-                .string(50),
+                .primary_key()
+                .formatted_string(50),
             msi::Column::build("Argument")
-                .category(msi::Category::Formatted)
-                .string(255),
+                .primary_key()
+                .formatted_string(255),
             msi::Column::build("Condition")
+                .primary_key()
                 .nullable()
                 .category(msi::Category::Condition)
                 .string(255),
             msi::Column::build("Ordering")
-                .primary_key()
                 .nullable()
                 .range(0, 0x7fffffff)
                 .int16(),
@@ -1819,14 +1808,9 @@ fn create_event_mapping_table(
     package.create_table(
         "EventMapping",
         vec![
-            msi::Column::build("Dialog_").id_string(72),
-            msi::Column::build("Control_")
-                .primary_key()
-                .category(msi::Category::Identifier)
-                .string(50),
-            msi::Column::build("Event")
-                .category(msi::Category::Identifier)
-                .string(50),
+            msi::Column::build("Dialog_").primary_key().id_string(72),
+            msi::Column::build("Control_").primary_key().id_string(50),
+            msi::Column::build("Event").primary_key().id_string(50),
             msi::Column::build("Attribute")
                 .category(msi::Category::Identifier)
                 .string(50),
@@ -2270,5 +2254,107 @@ mod tests {
             None,
             "elevate = false must not set ALLUSERS"
         );
+    }
+
+    /// Windows Installer rejects standard tables whose composite primary
+    /// keys do not match the documented schema (error 2229).  Check the key
+    /// bit in `_Columns` directly rather than relying on an external MSI.
+    #[test]
+    fn standard_dialog_tables_have_the_documented_keys() {
+        const KEY_BIT: i32 = 0x2000;
+        const LOCALIZABLE_BIT: i32 = 0x0200;
+
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+        let columns: Vec<_> = package
+            .select_rows(msi::Select::table("_Columns"))
+            .unwrap()
+            .map(|row| (cell(&row, 0), cell(&row, 2), int_cell(&row, 3)))
+            .collect();
+
+        let tables: [(&str, &[&str]); 4] = [
+            ("Control", &["Dialog_", "Control"]),
+            (
+                "ControlEvent",
+                &["Dialog_", "Control_", "Event", "Argument", "Condition"],
+            ),
+            ("EventMapping", &["Dialog_", "Control_", "Event"]),
+            ("CreateFolder", &["Directory_", "Component_"]),
+        ];
+        for (table, keys) in tables {
+            for (_, name, type_bits) in columns.iter().filter(|(t, _, _)| t == table) {
+                assert_eq!(
+                    type_bits & KEY_BIT != 0,
+                    keys.contains(&name.as_str()),
+                    "unexpected primary-key flag for {table}.{name}: {type_bits:#x}"
+                );
+            }
+        }
+
+        // Control.Text and Control.Help must also be localizable; omitting
+        // this bit still produces error 2229 for the dialog's Control view.
+        for name in ["Text", "Help"] {
+            let type_bits = columns
+                .iter()
+                .find(|(table, column, _)| table == "Control" && column == name)
+                .map(|(_, _, type_bits)| *type_bits)
+                .unwrap_or_else(|| panic!("Control.{name} is missing"));
+            assert_ne!(
+                type_bits & LOCALIZABLE_BIT,
+                0,
+                "Control.{name} must be localizable"
+            );
+        }
+    }
+
+    /// Every non-empty Control_Next chain on a dialog must be one complete
+    /// cycle.  Broken chains fail at runtime with error 2809; two controls
+    /// pointing at the same successor fail with error 2810.
+    #[test]
+    fn dialog_control_next_pointers_form_single_cycles() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+        let mut dialogs: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        > = std::collections::HashMap::new();
+        for row in package.select_rows(msi::Select::table("Control")).unwrap() {
+            let next = cell(&row, 10);
+            if !next.is_empty() {
+                dialogs
+                    .entry(cell(&row, 0))
+                    .or_default()
+                    .insert(cell(&row, 1), next);
+            }
+        }
+
+        assert_eq!(dialogs.len(), 6, "every dialog needs a tab-order cycle");
+        for (dialog, pointers) in dialogs {
+            let start = pointers.keys().next().expect("dialog has no pointers");
+            let mut current = start.clone();
+            let mut visited = std::collections::HashSet::new();
+            loop {
+                assert!(
+                    visited.insert(current.clone()),
+                    "{dialog}: Control_Next enters a cycle before returning to {start}"
+                );
+                current = pointers
+                    .get(&current)
+                    .unwrap_or_else(|| panic!("{dialog}: {current} has no outgoing pointer"))
+                    .clone();
+                if &current == start {
+                    break;
+                }
+            }
+            assert_eq!(
+                visited.len(),
+                pointers.len(),
+                "{dialog}: Control_Next pointers do not form one cycle"
+            );
+        }
     }
 }

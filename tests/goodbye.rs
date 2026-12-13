@@ -3,16 +3,22 @@ mod common;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
+/// The standalone `examples/goodbye` crate that gets bundled here.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn example_dir() -> std::path::PathBuf {
+    common::project_root().join("examples/goodbye")
+}
+
 #[test]
 #[cfg(target_os = "macos")]
 fn osx() {
     use std::fs;
     common::setup_example_binary("goodbye");
 
-    let root = common::project_root();
+    let example = example_dir();
     let output = Command::new(common::cargo_bundle_bin())
-        .args(["bundle", "--example", "goodbye", "--format", "osx"])
-        .current_dir(&root)
+        .args(["bundle", "--format", "osx"])
+        .current_dir(&example)
         .env("CARGO_BUNDLE_SKIP_BUILD", "1")
         .output()
         .expect("Failed to execute cargo-bundle");
@@ -24,7 +30,7 @@ fn osx() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let app_path = root.join("target/debug/examples/bundle/osx/Goodbye.app");
+    let app_path = example.join("target/debug/bundle/osx/Goodbye.app");
     assert!(app_path.exists(), "App bundle not found at {:?}", app_path);
 
     // PNG icons should have been packed into an ICNS file.
@@ -41,10 +47,10 @@ fn osx() {
 fn deb() {
     common::setup_example_binary("goodbye");
 
-    let root = common::project_root();
+    let example = example_dir();
     let output = Command::new(common::cargo_bundle_bin())
-        .args(["bundle", "--example", "goodbye", "--format", "deb"])
-        .current_dir(&root)
+        .args(["bundle", "--format", "deb"])
+        .current_dir(&example)
         .env("CARGO_BUNDLE_SKIP_BUILD", "1")
         .output()
         .expect("Failed to execute cargo-bundle");

@@ -761,6 +761,18 @@ fn load_metadata(dir: &Path) -> crate::Result<Metadata> {
         .exec()?)
 }
 
+/// The package types produced for `target_os` when `--format` is not given.
+fn default_package_types(target_os: &str) -> crate::Result<Vec<PackageType>> {
+    match target_os {
+        "macos" => Ok(vec![PackageType::OsxBundle, PackageType::OsxDmg]),
+        "android" => Ok(vec![PackageType::AndroidApk]),
+        "ios" => Ok(vec![PackageType::IosBundle]),
+        "linux" => Ok(vec![PackageType::Deb, PackageType::AppImage]), // TODO: Do Rpm too, once it's implemented.
+        "windows" => Ok(vec![PackageType::WindowsMsi, PackageType::WindowsBundle]),
+        os => anyhow::bail!("Native {} bundles not yet supported.", os),
+    }
+}
+
 impl Settings {
     pub fn new(current_dir: PathBuf, cli: &crate::Cli) -> crate::Result<Self> {
         let package_type = cli.format;
@@ -852,11 +864,28 @@ impl Settings {
                 name.clone(),
             ),
         };
-        let binary_extension = match package_type {
-            Some(PackageType::WindowsMsi)
-            | Some(PackageType::WxsMsi)
-            | Some(PackageType::WindowsBundle) => ".exe",
-            _ => "",
+        // The shipped executables carry the suffix of the OS they are built
+        // for.  Resolve the formats the way `package_types()` does: without
+        // `--format` the target OS's defaults apply, so a plain `cargo bundle`
+        // on Windows still looks for `foo.exe`.
+        let package_types = match package_type {
+            Some(package_type) => vec![package_type],
+            None => default_package_types(
+                targets
+                    .first()
+                    .map(|(_, info)| info.target_os())
+                    .unwrap_or(std::env::consts::OS),
+            )?,
+        };
+        let binary_extension = if package_types.iter().any(|package_type| {
+            matches!(
+                package_type,
+                PackageType::WindowsMsi | PackageType::WxsMsi | PackageType::WindowsBundle
+            )
+        }) {
+            ".exe"
+        } else {
+            ""
         };
         binary_name += binary_extension;
         let prebuilt_binary = cli.binary_path.is_some();
@@ -1172,14 +1201,7 @@ impl Settings {
             } else {
                 std::env::consts::OS
             };
-            match target_os {
-                "macos" => Ok(vec![PackageType::OsxBundle, PackageType::OsxDmg]),
-                "android" => Ok(vec![PackageType::AndroidApk]),
-                "ios" => Ok(vec![PackageType::IosBundle]),
-                "linux" => Ok(vec![PackageType::Deb, PackageType::AppImage]), // TODO: Do Rpm too, once it's implemented.
-                "windows" => Ok(vec![PackageType::WindowsMsi, PackageType::WindowsBundle]),
-                os => anyhow::bail!("Native {} bundles not yet supported.", os),
-            }
+            default_package_types(target_os)
         }
     }
 

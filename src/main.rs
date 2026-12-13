@@ -116,9 +116,13 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
         cargo.arg(format!("--features={features}"));
     }
     match settings.build_artifact() {
-        // An unrestricted `cargo build` already compiles every `[[bin]]`
-        // target, so the additional binaries need no extra arguments here.
-        BuildArtifact::Main => {}
+        // Build every executable the bundle will ship, so packaging can never
+        // fail on a binary cargo did not produce.
+        BuildArtifact::Main => {
+            for executable in settings.executables() {
+                cargo.arg(format!("--bin={}", executable.name()));
+            }
+        }
         BuildArtifact::Bin(name) => {
             cargo.arg(format!("--bin={name}"));
             add_bin_args_for_shipped_executables(&mut cargo, settings);
