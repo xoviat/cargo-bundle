@@ -27,7 +27,7 @@ const UNUSED_PELS_PER_METER: i32 = 0;
 const UNUSED_COLOR_TABLE_ENTRIES: u32 = 0;
 
 /// Offsets into the BITMAPINFOHEADER for the bits-per-pixel field, used in tests.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 const BITMAPINFOHEADER_BITS_PER_PIXEL_OFFSET: usize = 14;
 
 /// A single icon entry stored as a BITMAPINFOHEADER + bottom-up BGRA pixels +

@@ -100,6 +100,9 @@ fn create_staging_disk_image(
 }
 
 /// Mounts the staging image, copies assets over, and guarantees unmounting via RAII Drop.
+///
+/// `settings` is only consumed by the unix-only volume decoration below.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn populate_disk_image(
     settings: &Settings,
     staging_disk_image_path: &Path,

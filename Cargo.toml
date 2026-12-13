@@ -54,61 +54,89 @@ dmg_background = "examples/hello/dmg-background.svg"
 windows-signing = ["dep:osslsigncode"]
 
 [dependencies]
-anyhow = "1.0.102"
+anyhow = "1.0.105"
 apk = { package = "rust-apk", version = "1.0.0", default-features = false }
 # `rust-apk` 1.0.0 calls `rsa::pkcs1v15` but only requests rsa's `oid`
 # feature, and `pkcs1v15` stopped being part of rsa's `default` features in
 # 0.10.0.  Requesting it here fixes the build through feature unification.
+#
+# `rsa` is also used directly by `bundle::sigstore_provider`.
 rsa = { version = "0.10", features = ["pkcs1v15"] }
+# RustCrypto backend for `sigstore-crypto` (see `bundle::sigstore_provider`),
+# which replaces its default `aws-lc-rs`/`aws-lc-sys` backend.  All of these
+# are pure Rust and most are already in the tree through `rust-apk`.
+ed25519-dalek = "3"
+p256 = "0.14"
+p384 = "0.14"
+p521 = "0.14"
+sha2 = "0.11"
 ar = "0.9.0"
 cab = "0.6.0"
 cargo_metadata = "0.23.1"
-chrono = "0.4.44"
-clap = { version = "4.5.60", features = ["derive", "wrap_help", "cargo"] }
-dirs = "6.0.0"
-ds_parser = "0.3.0"
-glob = "0.3.3"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive", "wrap_help", "cargo"] }
+dirs = "7.0.0"
+glob = "0.3.4"
 goblin = "0.10"
-ld-so-cache = "0.1.0"
-icns = "0.4.0"
+icns = "0.5.0"
 image = { version = "0.25.10", features = ["png"] }
-libflate = "2.2.1"
-md5 = "0.8.0"
+libflate = "2.3.3"
+md5 = "0.8.1"
 msi = "0.11.1"
-plist = "1.10.0"
-quick-xml = { version = "0.39.2", features = ["serialize"] }
-reqwest = { version = "0.13.2", features = [
+plist = "1.10.5"
+quick-xml = { version = "0.42.0", features = ["serialize"] }
+reqwest = { version = "0.13.5", features = [
     "blocking",
     "native-tls",
 ], default-features = false }
 tempfile = "3.27.0"
-resvg = "0.45"
-serde = "1.0.228"
-serde_derive = "1.0.228"
-serde_json = "1.0.149"
+resvg = "0.51"
+serde = "1.0.230"
+serde_derive = "1.0.230"
+serde_json = "1.0.157"
 strsim = "0.11.1"
-tar = "0.4.44"
+tar = "0.4.46"
 target_build_utils = "0.3.1"
 term = "1.2.1"
 tiff = "0.11.3"
-toml = "0.9.8"
-uuid = { version = "1.22.0", features = ["v5"] }
-walkdir = "2.5.0"
-zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
-alias_record = "0.3.0"
+toml = "1.2.3"
+uuid = { version = "1.29.3", features = ["v5"] }
+walkdir = "3.1.1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 appimage = { package = "appimage-rs", version = "0.1.0" }
 apple-codesign = { version = "0.29.0", default-features = false }
-osslsigncode = { version = "0.1.2", optional = true }
-sigstore-sign = { version = "0.15.1", default-features = false, features = ["native-tls", "tuf", "aws-lc-rs"] }
+osslsigncode = { version = "0.1.3", optional = true }
+# `default-features = false` keeps `sigstore-crypto`'s `aws-lc-rs` backend (and
+# with it the C library `aws-lc-sys`) out of the tree: TLS goes through
+# `native-tls`, and signing/verification crypto comes from the RustCrypto
+# provider in `bundle::sigstore_provider`.
+sigstore-sign = { version = "0.18.0", default-features = false, features = ["native-tls", "tuf"] }
+# `bundle::sigstore_provider` implements `sigstore-crypto`'s `CryptoProvider`,
+# so both sigstore crates are declared directly (with default features off, to
+# keep the `aws-lc-rs` backend out of the tree).
+sigstore-crypto = { version = "0.18", default-features = false }
+sigstore-types = "0.18"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 
+# Only used by `bundle::dmg_finder` (Finder aliases and `.DS_Store` parsing),
+# which is compiled on unix only.
+[target.'cfg(unix)'.dependencies]
+alias_record = "0.3.0"
+ds_parser = "0.4.0"
+
+# Only used by the AppImage bundler's `ld.so.cache` reader on Linux hosts.
+[target.'cfg(target_os = "linux")'.dependencies]
+ld-so-cache = "0.1.0"
+
 [target.'cfg(target_os = "windows")'.dependencies]
-resvg = "0.45"
+resvg = "0.51"
 winres-edit = "0.2.0"
 
 [dev-dependencies]
 p12 = "0.6.3"
 winit = "0.30.13"
+# Must match the `x509-certificate` version that `apple-codesign` exposes in
+# its public API (0.24 as of apple-codesign 0.29).
 x509-certificate = "0.24.0"
 
 [[example]]

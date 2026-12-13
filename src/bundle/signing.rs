@@ -157,6 +157,9 @@ pub fn sign_linux_artifacts(
     let Some(config) = settings.linux_signing() else {
         return Ok(());
     };
+    // Register the RustCrypto `sigstore-crypto` backend before any Sigstore
+    // operation runs, so no `aws-lc-sys` build is needed.
+    crate::bundle::sigstore_provider::install();
     let token = std::env::var(&config.identity_token_env).with_context(|| {
         format!(
             "Linux Sigstore identity token environment variable `{}` is not set",

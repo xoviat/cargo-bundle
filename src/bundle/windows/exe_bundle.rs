@@ -20,7 +20,7 @@ use super::icon::Icon;
 #[cfg(target_os = "windows")]
 use resvg::tiny_skia::{Pixmap, Transform};
 #[cfg(target_os = "windows")]
-use resvg::usvg::{Options, Tree};
+use resvg::usvg::{Options, Resolvers, Tree};
 
 #[cfg(target_os = "windows")]
 const ICON_PIXEL_SIZES: &[u32] = &[16, 24, 32, 48, 64, 96, 128, 256, 512];
@@ -195,8 +195,12 @@ fn embed_svg_icons(
     let svg_text = std::fs::read_to_string(svg_path)
         .with_context(|| format!("Failed to read SVG icon {svg_path:?}"))?;
     let svg_parse_options = Options::default();
-    let svg_tree = Tree::from_data(svg_text.as_bytes(), &svg_parse_options)
-        .with_context(|| "Failed to parse SVG icon data")?;
+    let svg_tree = Tree::from_data(
+        svg_text.as_bytes(),
+        &svg_parse_options,
+        &Resolvers::default(),
+    )
+    .with_context(|| "Failed to parse SVG icon data")?;
 
     let mut group_icon = GroupIcon::default();
 

@@ -12,6 +12,7 @@ mod msi_bundle;
 mod osx_bundle;
 mod settings;
 mod signing;
+mod sigstore_provider;
 mod windows;
 mod wxsmsi_bundle;
 

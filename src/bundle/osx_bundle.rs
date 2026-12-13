@@ -25,7 +25,7 @@ use anyhow::Context;
 use image::imageops::FilterType::Lanczos3;
 use image::{self, GenericImageView};
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree};
+use resvg::usvg::{Options, Resolvers, Tree};
 use std::cmp::min;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -500,8 +500,8 @@ fn create_icns_from_svg(
         .with_context(|| format!("Failed to read SVG file {svg_path:?}"))?;
 
     let opt = Options::default();
-    let tree =
-        Tree::from_data(svg_data.as_bytes(), &opt).with_context(|| "Failed to parse SVG data")?;
+    let tree = Tree::from_data(svg_data.as_bytes(), &opt, &Resolvers::default())
+        .with_context(|| "Failed to parse SVG data")?;
 
     let mut family = icns::IconFamily::new();
 

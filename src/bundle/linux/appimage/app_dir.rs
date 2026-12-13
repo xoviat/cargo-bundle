@@ -11,7 +11,7 @@ use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{Options, Tree},
+    usvg::{Options, Resolvers, Tree},
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -179,7 +179,7 @@ impl<'a> AppDirectory<'a> {
             .with_context(|| format!("Failed to read SVG icon {icon_path:?}"))?;
 
         let render_options = Options::default();
-        let tree = Tree::from_data(svg_data.as_bytes(), &render_options)
+        let tree = Tree::from_data(svg_data.as_bytes(), &render_options, &Resolvers::default())
             .with_context(|| "Failed to parse SVG for .DirIcon")?;
 
         let pixel_size: u32 = 256;
@@ -276,7 +276,7 @@ fn copy_metainfo_with_localizations(
     // `trkey` attribute.  We suppress writing those elements' own content and
     // instead re-emit localized copies after the closing tag.
     struct PendingElement {
-        tag: Vec<u8>,
+        tag: String,
         /// Reconstructed opening tag bytes (without the trkey attribute) for
         /// the base (unlocalized) element.
         opening_bytes: Vec<u8>,
@@ -315,9 +315,8 @@ fn copy_metainfo_with_localizations(
                     let attribute = attribute_result.with_context(|| {
                         format!("Invalid XML attribute in {}", source.display())
                     })?;
-                    if attribute.key.as_ref() == b"trkey" {
-                        translation_key =
-                            Some(String::from_utf8_lossy(&attribute.value).into_owned());
+                    if attribute.key.as_ref() == "trkey" {
+                        translation_key = Some(attribute.value.into_owned());
                     } else {
                         filtered_attributes.push(attribute);
                     }
@@ -325,9 +324,7 @@ fn copy_metainfo_with_localizations(
 
                 if let Some(key) = translation_key {
                     // Build the opening tag bytes without trkey for later replay.
-                    let mut opening = BytesStart::new(
-                        String::from_utf8_lossy(element.name().as_ref()).into_owned(),
-                    );
+                    let mut opening = BytesStart::new(element.name().as_ref().to_owned());
                     for attribute in &filtered_attributes {
                         opening.push_attribute((attribute.key.as_ref(), attribute.value.as_ref()));
                     }
@@ -346,9 +343,7 @@ fn copy_metainfo_with_localizations(
                     });
                 } else {
                     // Ordinary element — pass through as-is.
-                    let mut passthrough = BytesStart::new(
-                        String::from_utf8_lossy(element.name().as_ref()).into_owned(),
-                    );
+                    let mut passthrough = BytesStart::new(element.name().as_ref().to_owned());
                     for attribute in &filtered_attributes {
                         passthrough
                             .push_attribute((attribute.key.as_ref(), attribute.value.as_ref()));
@@ -366,7 +361,7 @@ fn copy_metainfo_with_localizations(
                         continue;
                     }
                     // Closing the trkey element — emit base + localized copies.
-                    let tag_name = String::from_utf8_lossy(&pending_element.tag).into_owned();
+                    let tag_name = pending_element.tag.clone();
                     let inner_text = pending_element.inner_text.clone();
                     let translation_key = pending_element.translation_key.clone();
                     let opening_bytes = pending_element.opening_bytes.clone();
@@ -418,9 +413,7 @@ fn copy_metainfo_with_localizations(
 
             Ok(Event::Text(text)) => {
                 if let Some(ref mut pending_element) = pending {
-                    pending_element
-                        .inner_text
-                        .push_str(&String::from_utf8_lossy(&text));
+                    pending_element.inner_text.push_str(&text);
                 } else {
                     writer
                         .write_event(Event::Text(text))

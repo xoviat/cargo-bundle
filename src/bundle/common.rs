@@ -285,11 +285,18 @@ mod tests {
             let mut file = create_file(&tmp.path().join("orig/sub/file.txt")).unwrap();
             writeln!(file, "Hello, world!").unwrap();
         }
-        symlink_file(
+        if let Err(error) = symlink_file(
             &tmp.path().join("orig/sub/file.txt"),
             &tmp.path().join("orig/link"),
-        )
-        .unwrap();
+        ) {
+            // Creating symlinks on Windows requires SeCreateSymbolicLinkPrivilege
+            // (or Developer Mode), which not every test environment has.
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("skipping test, symlinks are not permitted here: {error}");
+                return;
+            }
+            panic!("failed to create test symlink: {error}");
+        }
         assert_eq!(
             std::fs::read(tmp.path().join("orig/link"))
                 .unwrap()

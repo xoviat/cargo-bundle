@@ -1076,13 +1076,13 @@ impl Settings {
     ) -> crate::Result<BundleSettings> {
         let mut merged = serde_json::to_value(base)?;
         let overlay = serde_json::to_value(overlay)?;
-        if let serde_json::Value::Object(base_map) = &mut merged {
-            if let serde_json::Value::Object(overlay_map) = overlay {
-                for (key, value) in overlay_map {
-                    // `null` means "not set in the overlay": keep the base.
-                    if !value.is_null() {
-                        base_map.insert(key, value);
-                    }
+        if let serde_json::Value::Object(base_map) = &mut merged
+            && let serde_json::Value::Object(overlay_map) = overlay
+        {
+            for (key, value) in overlay_map {
+                // `null` means "not set in the overlay": keep the base.
+                if !value.is_null() {
+                    base_map.insert(key, value);
                 }
             }
         }
@@ -1480,6 +1480,7 @@ impl Settings {
     /// An SVG that becomes the Finder window background of the DMG. It must
     /// contain elements with ids `app` and `applications`, whose centers
     /// become the icon positions.
+    #[cfg(unix)]
     pub fn osx_dmg_background(&self) -> Option<&Path> {
         self.bundle_settings
             .osx

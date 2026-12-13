@@ -1,3 +1,7 @@
+// Integration test binaries each pull in a different subset of these helpers,
+// and most are platform specific, so not every binary uses all of them.
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::PathBuf;
 

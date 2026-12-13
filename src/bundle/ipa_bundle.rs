@@ -13,7 +13,7 @@ use anyhow::{Context, bail, ensure};
 use std::fs::{self, File};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
-use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
+use zip::{CompressionMethod, DateTime, System, ZipWriter, write::SimpleFileOptions};
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     // Simulator and Mac Catalyst builds cannot be installed from an IPA.
@@ -47,6 +47,10 @@ fn write_archive(
             .compression_method(CompressionMethod::Deflated)
             .last_modified_time(DateTime::default())
             .unix_permissions(mode)
+            // Always record a Unix archive: an IPA carries real unix modes, and
+            // without this zip marks entries as MS-DOS on Windows hosts, which
+            // discards the permissions we just set.
+            .system(System::Unix)
     };
     let mut zip = ZipWriter::new(writer);
     for entry in walkdir::WalkDir::new(payload).sort_by_file_name() {
@@ -102,7 +106,8 @@ mod tests {
             let mut file = zip.by_index(index).unwrap();
             let mut content = String::new();
             file.read_to_string(&mut content).unwrap_or_default();
-            entries.push((file.name().to_owned(), file.unix_mode().unwrap(), content));
+            let name = file.name().expect("zip entry name").into_owned();
+            entries.push((name, file.unix_mode().unwrap(), content));
         }
         let entry = |name: &str, mode, content: &str| (name.to_owned(), mode, content.to_owned());
         assert_eq!(
