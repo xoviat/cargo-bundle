@@ -109,6 +109,8 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     set_summary_info(&mut package, guid, settings);
     create_property_table(&mut package, guid, settings)
         .with_context(|| "Failed to generate Property table")?;
+    create_upgrade_table(&mut package, settings)
+        .with_context(|| "Failed to generate Upgrade table")?;
 
     // Copy resource files into package:
     let mut resources = collect_resource_info(settings)
@@ -127,6 +129,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         &mut package,
         &directories,
         (!gui_executables.is_empty()).then(|| start_menu_folder_name(settings)),
+        settings,
     )
     .with_context(|| "Failed to generate Directory table")?;
     create_feature_table(&mut package, settings)
@@ -215,10 +218,61 @@ fn new_empty_package(msi_path: &Path) -> crate::Result<Package> {
     Ok(package)
 }
 
-// Generates a GUID for the package, based on `settings.bundle_identifier()`.
+// Generates the ProductCode for the package.
+//
+// A major upgrade installs a *new* ProductCode, so the GUID is derived from
+// both the bundle identity and its version: each released version gets its
+// own ProductCode, which is what lets `FindRelatedProducts` recognise the
+// previously installed version as a different product.
 fn generate_package_guid(settings: &Settings) -> Uuid {
     let namespace = Uuid::from_bytes(UUID_NAMESPACE);
-    Uuid::new_v5(&namespace, settings.bundle_identifier().as_bytes())
+    let seed = format!(
+        "{}\u{0}{}",
+        settings.bundle_identifier(),
+        settings.version_string()
+    );
+    Uuid::new_v5(&namespace, seed.as_bytes())
+}
+
+// Property that `FindRelatedProducts` writes the detected product codes into;
+// `RemoveExistingProducts` then removes those products.  Must be a public
+// (uppercase) property and is listed in `SecureCustomProperties` so it
+// survives when the installer runs elevated.
+const UPGRADE_ACTION_PROPERTY: &str = "RELATEDPRODUCTS";
+
+// Generates the UpgradeCode for the package.
+//
+// The UpgradeCode identifies the product line across versions and is what
+// `FindRelatedProducts` matches on, so it must stay stable for the lifetime
+// of the product: it is derived from the bundle identity alone.  The seed
+// matches the `wxsmsi` backend so both formats agree on the UpgradeCode.
+fn generate_upgrade_code(settings: &Settings) -> Uuid {
+    let namespace = Uuid::from_bytes(UUID_NAMESPACE);
+    let product_name = settings.bundle_name();
+    let manufacturer = settings
+        .authors_comma_separated()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| product_name.to_string());
+    let name = product_name.to_string() + manufacturer.as_str();
+    Uuid::new_v5(&namespace, name.as_bytes())
+}
+
+// Whether the bundled binary targets a 64-bit architecture.  This decides
+// both the summary `Template` and which Program Files directory the package
+// installs into.
+fn is_64bit(settings: &Settings) -> bool {
+    matches!(settings.binary_arch(), "x86_64" | "aarch64")
+}
+
+// The Directory table parent matching the package architecture.  An x64
+// package must install into `ProgramFiles64Folder`, otherwise it lands in
+// `Program Files (x86)`.
+fn program_files_directory(settings: &Settings) -> &'static str {
+    if is_64bit(settings) {
+        "ProgramFiles64Folder"
+    } else {
+        "ProgramFilesFolder"
+    }
 }
 
 // Populates the summary metadata for the package from the bundle settings.
@@ -242,7 +296,7 @@ fn set_summary_info(package: &mut Package, package_guid: Uuid, settings: &Settin
     // rejects packages that lack it with error 1613 ("install a service
     // pack that contains a newer version of the Windows Installer
     // service").
-    summary_info.set_arch("x64");
+    summary_info.set_arch(if is_64bit(settings) { "x64" } else { "x86" });
     summary_info.set_languages(&[msi::LanguageId::from_id(1033)]);
     summary_info.set_page_count(200);
     summary_info.set_doc_security(2);
@@ -262,50 +316,119 @@ fn create_property_table(
             msi::Column::build("Value").text_string(0),
         ],
     )?;
-    package.insert_rows(
-        msi::Insert::into("Property")
-            .row(vec![
-                msi::Value::from("Manufacturer"),
-                msi::Value::Str(authors),
-            ])
-            .row(vec![
-                msi::Value::from("ProductCode"),
-                msi::Value::from(package_guid),
-            ])
-            .row(vec![
-                msi::Value::from("ProductLanguage"),
-                msi::Value::from(msi::LanguageId::from_tag("en-US")),
-            ])
-            .row(vec![
-                msi::Value::from("ProductName"),
-                msi::Value::from(settings.bundle_name()),
-            ])
-            .row(vec![
-                msi::Value::from("ProductVersion"),
-                msi::Value::from(settings.version_string().to_string()),
-            ])
-            .row(vec![
-                msi::Value::from("DefaultUIFont"),
-                msi::Value::from("DefaultFont"),
-            ])
-            .row(vec![msi::Value::from("Mode"), msi::Value::from("Install")])
-            .row(vec![
-                msi::Value::from("Text_action"),
-                msi::Value::from("installation"),
-            ])
-            .row(vec![
-                msi::Value::from("Text_agent"),
-                msi::Value::from("installer"),
-            ])
-            .row(vec![
-                msi::Value::from("Text_Doing"),
-                msi::Value::from("installing"),
-            ])
-            .row(vec![
-                msi::Value::from("Text_done"),
-                msi::Value::from("installed"),
-            ]),
+    let mut insert = msi::Insert::into("Property")
+        .row(vec![
+            msi::Value::from("Manufacturer"),
+            msi::Value::Str(authors),
+        ])
+        .row(vec![
+            msi::Value::from("ProductCode"),
+            msi::Value::from(package_guid),
+        ])
+        .row(vec![
+            msi::Value::from("ProductLanguage"),
+            msi::Value::from(msi::LanguageId::from_tag("en-US")),
+        ])
+        .row(vec![
+            msi::Value::from("ProductName"),
+            msi::Value::from(settings.bundle_name()),
+        ])
+        .row(vec![
+            msi::Value::from("ProductVersion"),
+            msi::Value::from(settings.version_string().to_string()),
+        ])
+        .row(vec![
+            msi::Value::from("DefaultUIFont"),
+            msi::Value::from("DefaultFont"),
+        ])
+        .row(vec![msi::Value::from("Mode"), msi::Value::from("Install")])
+        .row(vec![
+            msi::Value::from("Text_action"),
+            msi::Value::from("installation"),
+        ])
+        .row(vec![
+            msi::Value::from("Text_agent"),
+            msi::Value::from("installer"),
+        ])
+        .row(vec![
+            msi::Value::from("Text_Doing"),
+            msi::Value::from("installing"),
+        ])
+        .row(vec![
+            msi::Value::from("Text_done"),
+            msi::Value::from("installed"),
+        ]);
+
+    // `ALLUSERS=1` declares a per-machine install, which is what Windows
+    // Installer elevates (the UAC prompt).  Without it the installer falls
+    // back to the per-user context, which cannot write to Program Files or
+    // register services: the install then fails with 1303 and reports 1603.
+    if settings.msi_elevate() {
+        insert = insert.row(vec![msi::Value::from("ALLUSERS"), msi::Value::from("1")]);
+    }
+
+    // The stable UpgradeCode plus the property that receives the product
+    // codes found by `FindRelatedProducts`.
+    insert = insert
+        .row(vec![
+            msi::Value::from("UpgradeCode"),
+            msi::Value::from(generate_upgrade_code(settings)),
+        ])
+        .row(vec![
+            msi::Value::from("SecureCustomProperties"),
+            msi::Value::from(UPGRADE_ACTION_PROPERTY),
+        ]);
+
+    package.insert_rows(insert)?;
+    Ok(())
+}
+
+// Creates and populates the `Upgrade` table, which is what
+// `FindRelatedProducts` and `RemoveExistingProducts` act on.
+//
+// The single row matches every installed product carrying our UpgradeCode:
+// the version bounds bracket every version Windows Installer can express
+// (inclusive on both ends), `Language` is null so all languages match, and
+// `Remove` is null so the whole related product is removed (`REMOVE=ALL`)
+// rather than just some of its features.
+fn create_upgrade_table(package: &mut Package, settings: &Settings) -> crate::Result<()> {
+    package.create_table(
+        "Upgrade",
+        vec![
+            msi::Column::build("UpgradeCode")
+                .primary_key()
+                .category(msi::Category::Guid)
+                .string(38),
+            msi::Column::build("VersionMin")
+                .primary_key()
+                .nullable()
+                .string(20),
+            msi::Column::build("VersionMax")
+                .primary_key()
+                .nullable()
+                .string(20),
+            msi::Column::build("Language")
+                .primary_key()
+                .nullable()
+                .string(255),
+            msi::Column::build("Attributes").primary_key().int16(),
+            msi::Column::build("Remove")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("ActionProperty").id_string(72),
+        ],
     )?;
+    package.insert_rows(msi::Insert::into("Upgrade").row(vec![
+        msi::Value::from(generate_upgrade_code(settings)),
+        msi::Value::from("0.0.0.0"),
+        msi::Value::from("255.255.65535"),
+        msi::Value::Null,
+        // msidbUpgradeAttributesVersionMinInclusive |
+        // msidbUpgradeAttributesVersionMaxInclusive.
+        msi::Value::Int(0x100 | 0x200),
+        msi::Value::Null,
+        msi::Value::from(UPGRADE_ACTION_PROPERTY),
+    ]))?;
     Ok(())
 }
 
@@ -405,7 +528,7 @@ fn collect_directory_info(
         PathBuf::new(),
         DirectoryInfo {
             key: "INSTALLDIR".to_string(),
-            parent_key: "ProgramFilesFolder".to_string(),
+            parent_key: program_files_directory(settings).to_string(),
             name: settings.bundle_name().to_string(),
             files: Vec::new(),
         },
@@ -671,6 +794,7 @@ fn create_directory_table(
     package: &mut Package,
     directories: &[DirectoryInfo],
     start_menu_folder: Option<String>,
+    settings: &Settings,
 ) -> crate::Result<()> {
     package.create_table(
         "Directory",
@@ -700,7 +824,7 @@ fn create_directory_table(
             msi::Value::from("SourceDir"),
         ])
         .row(vec![
-            msi::Value::from("ProgramFilesFolder"),
+            msi::Value::from(program_files_directory(settings)),
             msi::Value::from("TARGETDIR"),
             msi::Value::from("."),
         ]);
@@ -1271,7 +1395,7 @@ fn create_install_execute_sequence_table(
     let mut rows = Vec::new();
     let mut actions: Vec<(&str, &str, i32)> = vec![
         //("LaunchConditions", "", 100), // Requires a LaunchCondition table
-        //("FindRelatedProducts", "", 200), // Requires an Upgrade table
+        ("FindRelatedProducts", "NOT Installed", 200),
         //("AppSearch", "", 400), // Requires a Signature table
         //("CCPSearch", "NOT Installed", 500), // Requires a Signature or *Locator table
         //("RMCCPSearch", "NOT Installed", 600), // Requires the CCP_DRIVE property and a DrLocator table
@@ -1282,6 +1406,10 @@ fn create_install_execute_sequence_table(
         ("SetODBCFolders", "", 1100),
         //("MigrateFeatureStates", "", 1200),
         ("InstallValidate", "", 1400),
+        // Scheduled between InstallValidate and InstallInitialize so the
+        // previous version is uninstalled (stopping its services) before a
+        // single byte of the new version is written.
+        ("RemoveExistingProducts", "", 1450),
         ("InstallInitialize", "", 1500),
         ("AllocateRegistrySpace", "NOT Installed", 1550),
         ("ProcessComponents", "", 1600),
@@ -1326,7 +1454,6 @@ fn create_install_execute_sequence_table(
         ("PublishFeatures", "", 6300),
         ("PublishProduct", "", 6400),
         ("InstallFinalize", "", 6600),
-        //("RemoveExistingProducts", "", 6700), // Requires an Upgrade table
     ];
     // These standard actions only run when the table they process exists.
     if has_shortcuts {
@@ -1373,11 +1500,11 @@ fn create_install_ui_sequence_table(
         ],
     )?;
     let mut rows = Vec::new();
-    let actions: [(&str, &str, i32); 9] = [
+    let actions: [(&str, &str, i32); 10] = [
         ("FatalErrorDialog", "", -3),
         ("ExitDialog", "", -1),
         //("LaunchConditions", "", 100), // Requires a LaunchCondition table
-        //("FindRelatedProducts", "", 200), // Requires an Upgrade table
+        ("FindRelatedProducts", "NOT Installed", 200),
         //("AppSearch", "", 400), // Requires a Signature table
         //("CCPSearch", "NOT Installed", 500), // Requires a Signature or *Locator table
         //("RMCCPSearch", "NOT Installed", 600), // Requires the CCP_DRIVE property and a DrLocator table
@@ -1796,12 +1923,33 @@ mod tests {
     use clap::Parser;
     use std::path::PathBuf;
 
+    /// `bundle_project` writes to a fixed output path, so a test that builds
+    /// the bundle must not overlap with one that reads it: a concurrent
+    /// rebuild truncates the file another test is in the middle of reading.
+    static BUNDLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Hold [`BUNDLE_LOCK`] for the duration of a test that builds (or reads)
+    /// the shared bundle output.  A poisoned lock only means another test
+    /// failed, so carry on with the remaining state.
+    fn lock_bundle() -> std::sync::MutexGuard<'static, ()> {
+        BUNDLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Settings for the `multi-bin` fixture, with the dummy executables that
     /// `CARGO_BUNDLE_SKIP_BUILD` expects already in place.
     fn fixture_settings(format: &str) -> Settings {
+        fixture_settings_in("multi-bin", format)
+    }
+
+    /// Settings for the named fixture under `tests/fixtures`, with the dummy
+    /// executables that `CARGO_BUNDLE_SKIP_BUILD` expects already in place.
+    fn fixture_settings_in(fixture: &str, format: &str) -> Settings {
         let cli = Cli::try_parse_from(["cargo-bundle", "--format", format]).unwrap();
-        let current_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi-bin");
+        let current_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
         let settings = Settings::new(current_dir, &cli).unwrap();
         for executable in settings.executables() {
             if !executable.path().exists() {
@@ -1836,6 +1984,24 @@ mod tests {
         }
     }
 
+    /// The value of a `Property` table row, if the property is set.
+    fn property(package: &mut Package, name: &str) -> Option<String> {
+        package
+            .select_rows(msi::Select::table("Property"))
+            .unwrap()
+            .find(|row| cell(row, 0) == name)
+            .map(|row| cell(&row, 1))
+    }
+
+    /// Action name to sequence number for a sequence table.
+    fn sequence(package: &mut Package, table: &str) -> std::collections::HashMap<String, i32> {
+        package
+            .select_rows(msi::Select::table(table))
+            .unwrap()
+            .map(|row| (cell(&row, 0), int_cell(&row, 2)))
+            .collect()
+    }
+
     fn int_cell(row: &msi::Row, index: usize) -> i32 {
         match &row[index] {
             msi::Value::Int(value) => *value,
@@ -1845,6 +2011,7 @@ mod tests {
 
     #[test]
     fn msi_installs_executables_gui_shortcuts_and_services() {
+        let _guard = lock_bundle();
         let settings = fixture_settings("msi");
         let paths = bundle_project(&settings).unwrap();
         let msi_path = paths.first().expect("expected an MSI bundle");
@@ -1985,5 +2152,123 @@ mod tests {
                 "{action} missing from the InstallExecuteSequence table"
             );
         }
+    }
+
+    /// The generated package must be able to upgrade an already installed
+    /// version of itself: a stable UpgradeCode, an Upgrade table that matches
+    /// any previous version, the find/remove actions scheduled so the old
+    /// product (and its services) is gone before the new one installs, and a
+    /// ProductCode that changes with the version.
+    #[test]
+    fn major_upgrade_support() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let msi_path = paths.first().expect("expected an MSI bundle");
+        let mut package = msi::open(msi_path).unwrap();
+
+        // Per-machine by default: that is what makes the installer prompt for
+        // elevation (UAC) instead of failing with 1303/1603.
+        assert_eq!(
+            property(&mut package, "ALLUSERS").as_deref(),
+            Some("1"),
+            "MSIs must require elevation unless opted out"
+        );
+
+        let upgrade_code =
+            property(&mut package, "UpgradeCode").expect("UpgradeCode property missing");
+
+        // The Upgrade table is what FindRelatedProducts matches on.
+        assert!(package.has_table("Upgrade"), "Upgrade table missing");
+        let upgrade_rows: Vec<_> = package
+            .select_rows(msi::Select::table("Upgrade"))
+            .unwrap()
+            .collect();
+        assert_eq!(upgrade_rows.len(), 1, "expected exactly one Upgrade row");
+        let row = &upgrade_rows[0];
+        assert_eq!(
+            cell(row, 0),
+            upgrade_code,
+            "the Upgrade row must match the UpgradeCode property"
+        );
+        // Version bounds inclusive on both ends, covering every version.
+        assert_eq!(cell(row, 1), "0.0.0.0");
+        assert_eq!(cell(row, 2), "255.255.65535");
+        assert_eq!(int_cell(row, 4), 0x100 | 0x200);
+        // A null `Remove` removes the whole related product (REMOVE=ALL).
+        assert!(matches!(row[5], msi::Value::Null));
+        let action_property = cell(row, 6);
+        assert!(
+            !action_property.is_empty(),
+            "ActionProperty must name the property FindRelatedProducts fills"
+        );
+        let secure = property(&mut package, "SecureCustomProperties")
+            .expect("SecureCustomProperties property missing");
+        assert!(
+            secure.split(';').any(|name| name == action_property),
+            "{action_property} missing from SecureCustomProperties: {secure}"
+        );
+
+        // The ProductCode is scoped to the version: rebuilding after a version
+        // bump must yield a different ProductCode, otherwise the new MSI could
+        // not recognise the installed one as a related product.
+        let namespace = Uuid::from_bytes(UUID_NAMESPACE);
+        let identity_only = Uuid::new_v5(&namespace, settings.bundle_identifier().as_bytes());
+        let product_code = property(&mut package, "ProductCode").expect("ProductCode missing");
+        let product_code = Uuid::parse_str(product_code.trim_matches(['{', '}']))
+            .expect("ProductCode must be a GUID");
+        assert_ne!(
+            product_code, identity_only,
+            "ProductCode must change with the version"
+        );
+        assert_eq!(product_code, generate_package_guid(&settings));
+
+        // Sequence: find related products early, then remove them between
+        // InstallValidate and InstallInitialize - i.e. before the new
+        // version's services are stopped, installed and started.
+        let execute = sequence(&mut package, "InstallExecuteSequence");
+        assert_eq!(execute["FindRelatedProducts"], 200);
+        let remove = execute["RemoveExistingProducts"];
+        let validate = execute["InstallValidate"];
+        let initialize = execute["InstallInitialize"];
+        assert!(
+            validate < remove && remove < initialize,
+            "RemoveExistingProducts must run between InstallValidate ({validate}) and \
+             InstallInitialize ({initialize}), got {remove}"
+        );
+        for action in [
+            "StopServices",
+            "DeleteServices",
+            "InstallServices",
+            "StartServices",
+        ] {
+            assert!(
+                remove < execute[action],
+                "{action} must run after RemoveExistingProducts so the previous \
+                 version's services are stopped before the new ones start"
+            );
+        }
+        assert_eq!(
+            sequence(&mut package, "InstallUISequence")["FindRelatedProducts"],
+            200
+        );
+    }
+
+    /// `[package.metadata.bundle.msi] elevate = false` writes a per-user
+    /// package: without `ALLUSERS` the installer runs in the per-user
+    /// context and never prompts for elevation.
+    #[test]
+    fn msi_can_opt_out_of_elevation() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings_in("msi-per-user", "msi");
+        let paths = bundle_project(&settings).unwrap();
+        let msi_path = paths.first().expect("expected an MSI bundle");
+        let mut package = msi::open(msi_path).unwrap();
+
+        assert_eq!(
+            property(&mut package, "ALLUSERS"),
+            None,
+            "elevate = false must not set ALLUSERS"
+        );
     }
 }

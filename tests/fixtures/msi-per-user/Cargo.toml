@@ -1,0 +1,24 @@
+[package]
+name = "peruser"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture package that installs per user (no UAC prompt)"
+
+# Detach from the repository's workspace so `cargo metadata` can run on this
+# manifest on its own.
+[workspace]
+
+[[bin]]
+name = "peruser"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.peruser"
+name = "PerUser"
+short_description = "A fixture installed without elevation"
+bins = ["peruser"]
+
+# Opt out of the default per-machine install: the MSI then runs in the
+# per-user context and never prompts for elevation.
+[package.metadata.bundle.msi]
+elevate = false

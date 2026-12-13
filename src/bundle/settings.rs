@@ -188,6 +188,31 @@ struct OsxSettings {
     dmg_background: Option<PathBuf>,
 }
 
+/// Windows Installer (`msi`) packaging configuration.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct MsiSettings {
+    /// Whether installation requires elevation (a UAC prompt).
+    ///
+    /// Defaults to `true`: the package is written as a per-machine install
+    /// (`ALLUSERS=1`), which Windows Installer runs elevated.  Set this to
+    /// `false` for a per-user install that runs without prompting - only
+    /// sensible for bundles that need neither machine-wide paths nor
+    /// services, since services cannot be installed per user.
+    #[serde(default = "default_true")]
+    elevate: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for MsiSettings {
+    fn default() -> Self {
+        Self { elevate: true }
+    }
+}
+
 /// Android-only packaging configuration.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -588,6 +613,8 @@ struct BundleSettings {
     /// macOS-only packaging configuration.
     #[serde(alias = "macos")]
     osx: Option<OsxSettings>,
+    /// Windows Installer packaging configuration.
+    msi: Option<MsiSettings>,
     /// Android-only packaging configuration.
     #[serde(default)]
     android: AndroidSettings,
@@ -1493,6 +1520,16 @@ impl Settings {
         &self.bundle_settings.android
     }
 
+    /// Whether generated MSIs are per-machine installs that prompt for
+    /// elevation (UAC).  Defaults to `true`; `[package.metadata.bundle.msi]
+    /// elevate = false` opts into a per-user install without a prompt.
+    pub fn msi_elevate(&self) -> bool {
+        self.bundle_settings
+            .msi
+            .as_ref()
+            .is_none_or(|msi| msi.elevate)
+    }
+
     /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
     pub fn apple_signing_p12(&self) -> Option<&Path> {
         self.bundle_settings.apple_signing_p12.as_deref()
@@ -2047,5 +2084,23 @@ mod tests {
         assert_eq!(service.systemd_restart(), super::ServiceRestart::No);
         assert!(service.systemd_enable());
         assert_eq!(service.systemd_wanted_by(), vec!["multi-user.target"]);
+    }
+
+    #[test]
+    fn parses_msi_elevation_configuration() {
+        // Elevation - and with it the UAC prompt - is on by default.
+        let bundle: BundleSettings = toml::from_str("").unwrap();
+        assert!(bundle.msi.is_none());
+
+        // A `[msi]` table without the key keeps the default.
+        let bundle: BundleSettings = toml::from_str("[msi]").unwrap();
+        assert!(bundle.msi.unwrap().elevate);
+
+        // ...and it can be switched off for a per-user install.
+        let bundle: BundleSettings = toml::from_str("[msi]\nelevate = false").unwrap();
+        assert!(!bundle.msi.unwrap().elevate);
+
+        // Unknown keys are rejected, like the other platform tables.
+        assert!(toml::from_str::<BundleSettings>("[msi]\nnope = true").is_err());
     }
 }
