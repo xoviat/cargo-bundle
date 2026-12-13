@@ -221,6 +221,17 @@ impl AppCategory {
     }
 }
 
+impl serde::Serialize for AppCategory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let string = CATEGORY_STRINGS
+            .iter()
+            .find(|(_, category)| category == self)
+            .map(|(string, _)| *string)
+            .unwrap_or("utility");
+        serializer.serialize_str(string)
+    }
+}
+
 impl<'d> serde::Deserialize<'d> for AppCategory {
     fn deserialize<D: serde::Deserializer<'d>>(deserializer: D) -> Result<AppCategory, D::Error> {
         deserializer.deserialize_str(AppCategoryVisitor { did_you_mean: None })

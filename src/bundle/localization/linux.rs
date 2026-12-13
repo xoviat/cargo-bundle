@@ -10,7 +10,7 @@ use std::fmt::Write;
 /// Accepts either a semicolon-separated string or a TOML list of strings.
 /// Lists are joined with `;` and terminated with a trailing `;` per the
 /// [Desktop Entry Spec](https://specifications.freedesktop.org/desktop-entry-spec/latest/).
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum DesktopKeywords {
     String(String),
@@ -22,7 +22,7 @@ pub enum DesktopKeywords {
 /// TOML keys use FreeDesktop names (`Name`, `GenericName`, `Comment`, `Keywords`)
 /// so the manifest mirrors the generated desktop file. Only `localestring` keys
 /// are supported here; non-localizable keys (`Exec`, `Icon`, …) stay global.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct LinuxDesktopLocale {
     #[serde(rename = "Name", default)]
     pub name: Option<String>,

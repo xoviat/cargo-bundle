@@ -117,9 +117,8 @@ pub fn render_maintainer_scripts(settings: &Settings) -> crate::Result<Vec<(Stri
     let mut postinst = String::from(
         "#!/bin/sh\nset -e\n\ncase \"$1\" in\n    configure)\n        systemctl daemon-reload || true\n",
     );
-    let mut prerm = String::from(
-        "#!/bin/sh\nset -e\n\ncase \"$1\" in\n    remove|upgrade|deconfigure)\n",
-    );
+    let mut prerm =
+        String::from("#!/bin/sh\nset -e\n\ncase \"$1\" in\n    remove|upgrade|deconfigure)\n");
     let mut postrm = String::from("#!/bin/sh\nset -e\n\ncase \"$1\" in\n    purge)\n");
     for (key, service) in services {
         let unit = unit_file_name(service, key);

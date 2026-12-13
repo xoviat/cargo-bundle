@@ -45,7 +45,10 @@ fn deb_ships_every_executable_and_only_gui_entry_points() {
     let bundle_paths = common::parse_bundle_paths(&stdout);
     assert_eq!(bundle_paths.len(), 1, "Expected exactly one bundle path");
     let deb_path = &bundle_paths[0];
-    assert!(deb_path.exists(), "Debian package not found at {deb_path:?}");
+    assert!(
+        deb_path.exists(),
+        "Debian package not found at {deb_path:?}"
+    );
 
     let package_dir = deb_path
         .parent()
@@ -111,10 +114,9 @@ fn deb_ships_every_executable_and_only_gui_entry_points() {
     );
 
     // Each entry points at its own executable and name.
-    let tool_entry = fs::read_to_string(
-        package_dir.join("data/usr/share/applications/multibin-tool.desktop"),
-    )
-    .unwrap();
+    let tool_entry =
+        fs::read_to_string(package_dir.join("data/usr/share/applications/multibin-tool.desktop"))
+            .unwrap();
     assert!(tool_entry.contains("Exec=multibin-tool\n"), "{tool_entry}");
     assert!(tool_entry.contains("Name=MultiBin Tool\n"), "{tool_entry}");
     assert!(
@@ -136,6 +138,9 @@ fn single_entry_point_format_fails_for_multiple_gui_applications() {
         stderr.contains("cannot package multiple GUI applications"),
         "unexpected error:\n{stderr}"
     );
-    assert!(stderr.contains("multibin-tool"), "unexpected error:\n{stderr}");
+    assert!(
+        stderr.contains("multibin-tool"),
+        "unexpected error:\n{stderr}"
+    );
     assert!(stderr.contains("`deb`"), "unexpected error:\n{stderr}");
 }

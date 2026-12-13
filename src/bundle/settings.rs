@@ -122,7 +122,7 @@ pub enum BuildArtifact {
 }
 
 /// A single FreeDesktop desktop action.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct DesktopAction {
     /// Localizable display name for the action (required by the spec).
     #[serde(rename = "Name")]
@@ -144,7 +144,7 @@ pub struct DesktopAction {
 /// Windows Authenticode signing configuration. This is available only with
 /// cargo-bundle's `windows-signing` feature because its implementation links
 /// GPL-3.0-or-later code.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(not(feature = "windows-signing"), allow(dead_code))]
 pub struct WindowsSigningSettings {
     /// Path to a PKCS#12 (`.p12`/`.pfx`) signing certificate.
@@ -158,14 +158,14 @@ pub struct WindowsSigningSettings {
 }
 
 /// Keyless Sigstore configuration for Linux release artifacts.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct LinuxSigningSettings {
     /// Environment variable containing an OIDC token minted for the
     /// `sigstore` audience.
     pub identity_token_env: String,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct LinuxSettings {
     mime_types: Option<Vec<String>>,
@@ -176,7 +176,7 @@ struct LinuxSettings {
     desktop_actions: Option<HashMap<String, DesktopAction>>,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct OsxSettings {
     frameworks: Option<Vec<String>>,
@@ -189,7 +189,7 @@ struct OsxSettings {
 }
 
 /// Android-only packaging configuration.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidSettings {
     /// `android:versionCode`; defaults to 1.
@@ -205,7 +205,7 @@ pub struct AndroidSettings {
 }
 
 /// When the Windows service control manager should start a service.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceStartType {
     /// Started during system startup (`SERVICE_AUTO_START`).
@@ -218,7 +218,7 @@ pub enum ServiceStartType {
 }
 
 /// The process model of a Windows service.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ServiceKind {
     /// Runs in its own process (`SERVICE_WIN32_OWN_PROCESS`).
@@ -228,7 +228,7 @@ pub enum ServiceKind {
 }
 
 /// What Windows does when a service fails to start.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceErrorControl {
     /// Log the error and continue (`SERVICE_ERROR_IGNORE`).
@@ -242,7 +242,7 @@ pub enum ServiceErrorControl {
 }
 
 /// How systemd restarts a service.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ServiceRestart {
     #[serde(rename = "no")]
     No,
@@ -283,7 +283,7 @@ impl ServiceRestart {
 /// The `msi` and `wxsmsi` formats install them as Windows services, the `deb`
 /// format as a systemd unit; the remaining fields are platform-specific and
 /// documented below.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     /// Service name in the service control manager.  Defaults to the table
@@ -565,7 +565,7 @@ impl ServiceSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct BundleSettings {
     // General settings:
@@ -764,7 +764,8 @@ impl Settings {
         // `[[bin]]` target.
         let main_bundle_settings = bundle_settings.clone();
         let manifest_bins = main_bundle_settings.bins.clone().unwrap_or_default();
-        let entry_from_bins = cli.bin.is_empty() && cli.example.is_none() && !manifest_bins.is_empty();
+        let entry_from_bins =
+            cli.bin.is_empty() && cli.example.is_none() && !manifest_bins.is_empty();
         let build_artifact = if let Some(bin) = cli.bin.first() {
             BuildArtifact::Bin(bin.clone())
         } else if let Some(example) = cli.example.as_deref() {
@@ -802,16 +803,25 @@ impl Settings {
                     .as_ref()
                     .and_then(|bins| bins.get(name))
                 {
-                    Some(settings) => settings.clone(),
+                    Some(settings) => Settings::merge_bundle_settings(
+                        main_bundle_settings.clone(),
+                        settings.clone(),
+                    )?,
                     // A binary chosen from `bins` falls back to the package's
                     // main settings table without warning.
                     None if entry_from_bins => main_bundle_settings.clone(),
-                    None => bundle_settings_from_table(&main_bundle_settings.bin, "bin", name)?,
+                    None => Settings::merge_bundle_settings(
+                        main_bundle_settings.clone(),
+                        bundle_settings_from_table(&main_bundle_settings.bin, "bin", name)?,
+                    )?,
                 },
                 name.clone(),
             ),
             BuildArtifact::Example(name) => (
-                bundle_settings_from_table(&main_bundle_settings.example, "example", name)?,
+                Settings::merge_bundle_settings(
+                    main_bundle_settings.clone(),
+                    bundle_settings_from_table(&main_bundle_settings.example, "example", name)?,
+                )?,
                 name.clone(),
             ),
         };
@@ -952,7 +962,7 @@ impl Settings {
                 icon,
             });
         }
-        Ok(Settings {
+        let settings = Settings {
             package: package.clone(),
             package_type,
             targets,
@@ -968,7 +978,8 @@ impl Settings {
             binary_name,
             executables,
             bundle_settings,
-        })
+        };
+        Ok(settings)
     }
 
     pub fn manifest_path(&self) -> &Path {
@@ -1054,6 +1065,28 @@ impl Settings {
                 .root_package()
                 .ok_or_else(|| anyhow::anyhow!("No root package found in workspace")),
         }
+    }
+
+    /// Overlay a per-artifact settings table (bin/example) on top of the
+    /// package-level table, so keys like `resources` or `icon` defined
+    /// once for the package apply to every artifact unless overridden.
+    fn merge_bundle_settings(
+        base: BundleSettings,
+        overlay: BundleSettings,
+    ) -> crate::Result<BundleSettings> {
+        let mut merged = serde_json::to_value(base)?;
+        let overlay = serde_json::to_value(overlay)?;
+        if let serde_json::Value::Object(base_map) = &mut merged {
+            if let serde_json::Value::Object(overlay_map) = overlay {
+                for (key, value) in overlay_map {
+                    // `null` means "not set in the overlay": keep the base.
+                    if !value.is_null() {
+                        base_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        Ok(serde_json::from_value(merged)?)
     }
 
     fn bundle_settings_of_package(package: &Package) -> crate::Result<BundleSettings> {
@@ -1588,7 +1621,10 @@ impl Iterator for ResourcePaths<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppCategory, BundleSettings, ServiceErrorControl, ServiceKind, ServiceSettings, ServiceStartType};
+    use super::{
+        AppCategory, BundleSettings, ServiceErrorControl, ServiceKind, ServiceSettings,
+        ServiceStartType,
+    };
     use crate::bundle::localization::DesktopKeywords;
     use std::path::PathBuf;
 
@@ -1908,10 +1944,7 @@ mod tests {
         let tool = bins.get("multibin-tool").unwrap();
         assert_eq!(tool.gui, Some(true));
         assert_eq!(tool.name.as_deref(), Some("MultiBin Tool"));
-        assert_eq!(
-            tool.short_description.as_deref(),
-            Some("The MultiBin tool")
-        );
+        assert_eq!(tool.short_description.as_deref(), Some("The MultiBin tool"));
         // Binaries without their own table are shipped without an entry point.
         assert!(!bins.contains_key("multibin-helper"));
     }
@@ -1949,10 +1982,7 @@ mod tests {
 
         // The table key doubles as the service name.
         assert_eq!(service.service_name("acme_worker"), "acme_worker");
-        assert_eq!(
-            service.service_display_name("acme_worker"),
-            "Acme Worker"
-        );
+        assert_eq!(service.service_display_name("acme_worker"), "Acme Worker");
         assert_eq!(service.binary.as_deref(), Some("acmed"));
         assert_eq!(service.start_type(), ServiceStartType::Demand);
         assert_eq!(service.kind(), ServiceKind::ShareProcess);
@@ -1969,10 +1999,7 @@ mod tests {
 
         // start on install, stop on install, delete on uninstall; the
         // uninstall stop was turned off above.
-        assert_eq!(
-            service.service_control_event(),
-            0x001 | 0x002 | 0x080
-        );
+        assert_eq!(service.service_control_event(), 0x001 | 0x002 | 0x080);
 
         // WiX element values.
         assert_eq!(service.wix_service_type(), "shareProcess");
@@ -1983,17 +2010,14 @@ mod tests {
         assert_eq!(service.wix_control_remove(), Some("uninstall"));
 
         // Linux (systemd) values.
-        assert_eq!(
-            service.systemd_restart(),
-            super::ServiceRestart::OnFailure
-        );
+        assert_eq!(service.systemd_restart(), super::ServiceRestart::OnFailure);
         assert!(service.systemd_enable());
         assert_eq!(service.systemd_wanted_by(), vec!["multi-user.target"]);
+        assert_eq!(service.after.as_deref().unwrap()[0], "network.target");
         assert_eq!(
-            service.after.as_deref().unwrap()[0],
-            "network.target"
+            service.requires.as_deref().unwrap()[0],
+            "postgresql.service"
         );
-        assert_eq!(service.requires.as_deref().unwrap()[0], "postgresql.service");
     }
 
     #[test]

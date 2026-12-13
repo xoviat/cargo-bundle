@@ -170,23 +170,27 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         .with_context(|| "Failed to generate TextStyle table")?;
     // TODO: Create other needed tables.
 
-    // Create app icon:
-    package.create_table(
-        "Icon",
-        vec![
-            msi::Column::build("Name").primary_key().id_string(72),
-            msi::Column::build("Data").binary(),
-        ],
-    )?;
-    let icon_name = app_icon_name(settings);
-    {
+    // Create the app icon only when a supported source image was encoded.
+    // An Icon row with an empty stream makes PublishProduct fail (error 2612).
+    let mut icon_data = Vec::new();
+    create_app_icon(&mut icon_data, settings)?;
+    if !icon_data.is_empty() {
+        package.create_table(
+            "Icon",
+            vec![
+                msi::Column::build("Name").primary_key().id_string(72),
+                msi::Column::build("Data").binary(),
+            ],
+        )?;
+        let icon_name = app_icon_name(settings);
         let stream_name = format!("Icon.{icon_name}");
         let mut stream = package.write_stream(&stream_name)?;
-        create_app_icon(&mut stream, settings)?;
+        stream.write_all(&icon_data)?;
+        drop(stream);
+        package.insert_rows(
+            msi::Insert::into("Icon").row(vec![msi::Value::Str(icon_name), msi::Value::Binary]),
+        )?;
     }
-    package.insert_rows(
-        msi::Insert::into("Icon").row(vec![msi::Value::Str(icon_name), msi::Value::Binary]),
-    )?;
 
     package.flush()?;
     signing::sign_windows_artifact(settings, &msi_path)?;
@@ -205,7 +209,9 @@ fn new_empty_package(msi_path: &Path) -> crate::Result<Package> {
         .truncate(true)
         .open(msi_path)
         .with_context(|| format!("Failed to create file {msi_path:?}"))?;
-    let package = msi::Package::create(msi::PackageType::Installer, msi_file)?;
+    let mut package = msi::Package::create(msi::PackageType::Installer, msi_file)?;
+    // Use the conventional ANSI codepage for Windows Installer databases.
+    package.set_database_codepage(msi::CodePage::Windows1252);
     Ok(package)
 }
 
@@ -218,6 +224,8 @@ fn generate_package_guid(settings: &Settings) -> Uuid {
 // Populates the summary metadata for the package from the bundle settings.
 fn set_summary_info(package: &mut Package, package_guid: Uuid, settings: &Settings) {
     let summary_info = package.summary_info_mut();
+    // The code page must be set before any string properties (MSDN).
+    summary_info.set_codepage(msi::CodePage::Windows1252);
     summary_info.set_creation_time_to_now();
     summary_info.set_subject(settings.bundle_name().to_string());
     summary_info.set_uuid(package_guid);
@@ -228,6 +236,16 @@ fn set_summary_info(package: &mut Package, package_guid: Uuid, settings: &Settin
     let creating_app = crate::version_info!();
     summary_info.set_creating_application(creating_app);
     summary_info.set_word_count(2);
+    // REQUIRED summary properties: Template (platform;language) and Page
+    // Count, which carries the minimum Windows Installer version the
+    // package needs (x100: 200 = installer 2.0).  Windows Installer
+    // rejects packages that lack it with error 1613 ("install a service
+    // pack that contains a newer version of the Windows Installer
+    // service").
+    summary_info.set_arch("x64");
+    summary_info.set_languages(&[msi::LanguageId::from_id(1033)]);
+    summary_info.set_page_count(200);
+    summary_info.set_doc_security(2);
 }
 
 // Creates and populates the `Property` database table for the package.
@@ -256,7 +274,7 @@ fn create_property_table(
             ])
             .row(vec![
                 msi::Value::from("ProductLanguage"),
-                msi::Value::from(msi::Language::from_tag("en-US")),
+                msi::Value::from(msi::LanguageId::from_tag("en-US")),
             ])
             .row(vec![
                 msi::Value::from("ProductName"),
@@ -310,7 +328,17 @@ fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>
         let source_path = source_path?;
         let metadata = source_path.metadata()?;
         let size = metadata.len();
-        let dest_path = root_rsrc_dir.join(common::resource_relpath(&source_path));
+        // Runtime libraries (DLLs) must land next to the executables:
+        // Windows resolves implicit DLL dependencies from the
+        // application directory, not from Resources/.
+        let dest_path = if source_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            PathBuf::from(source_path.file_name().unwrap())
+        } else {
+            root_rsrc_dir.join(common::resource_relpath(&source_path))
+        };
         let filename = dest_path.file_name().unwrap().to_string_lossy().to_string();
         let info = ResourceInfo {
             source_path,
@@ -446,7 +474,10 @@ fn collect_component_bindings(
             .find(|resource| resource.filename == executable.file_name())
             .map(|resource| resource.file_key.clone())
             .ok_or_else(|| {
-                anyhow::anyhow!("Bundled executable `{}` was not found", executable.file_name())
+                anyhow::anyhow!(
+                    "Bundled executable `{}` was not found",
+                    executable.file_name()
+                )
             })?;
         bindings
             .file_keys
@@ -662,15 +693,17 @@ fn create_directory_table(
             msi::Value::Str(directory.name.clone()),
         ]);
     }
-    let mut insert = msi::Insert::into("Directory").row(vec![
-        msi::Value::from("TARGETDIR"),
-        msi::Value::Null,
-        msi::Value::from("SourceDir"),
-    ]).row(vec![
-        msi::Value::from("ProgramFilesFolder"),
-        msi::Value::from("TARGETDIR"),
-        msi::Value::from("."),
-    ]);
+    let mut insert = msi::Insert::into("Directory")
+        .row(vec![
+            msi::Value::from("TARGETDIR"),
+            msi::Value::Null,
+            msi::Value::from("SourceDir"),
+        ])
+        .row(vec![
+            msi::Value::from("ProgramFilesFolder"),
+            msi::Value::from("TARGETDIR"),
+            msi::Value::from("."),
+        ]);
     if let Some(folder) = start_menu_folder {
         // The standard directories the shortcuts are created in, plus the
         // per-product Start Menu subfolder.
@@ -954,7 +987,9 @@ fn create_service_install_table(
     package.create_table(
         "ServiceInstall",
         vec![
-            msi::Column::build("ServiceInstall").primary_key().id_string(72),
+            msi::Column::build("ServiceInstall")
+                .primary_key()
+                .id_string(72),
             msi::Column::build("Name").formatted_string(256),
             msi::Column::build("DisplayName")
                 .nullable()
@@ -968,9 +1003,15 @@ fn create_service_install_table(
             msi::Column::build("Dependencies")
                 .nullable()
                 .formatted_string(255),
-            msi::Column::build("StartName").nullable().formatted_string(255),
-            msi::Column::build("Password").nullable().formatted_string(255),
-            msi::Column::build("Arguments").nullable().formatted_string(255),
+            msi::Column::build("StartName")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("Password")
+                .nullable()
+                .formatted_string(255),
+            msi::Column::build("Arguments")
+                .nullable()
+                .formatted_string(255),
             msi::Column::build("Component_")
                 .foreign_key("Component", 1)
                 .id_string(72),
@@ -1075,7 +1116,9 @@ fn create_shortcut_table(
             msi::Column::build("Arguments")
                 .nullable()
                 .formatted_string(255),
-            msi::Column::build("Description").nullable().text_string(255),
+            msi::Column::build("Description")
+                .nullable()
+                .text_string(255),
             msi::Column::build("Hotkey").nullable().int16(),
             msi::Column::build("Icon_")
                 .nullable()
@@ -1094,7 +1137,9 @@ fn create_shortcut_table(
             msi::Column::build("DescriptionResourceDLL")
                 .nullable()
                 .formatted_string(255),
-            msi::Column::build("DescriptionResourceId").nullable().int16(),
+            msi::Column::build("DescriptionResourceId")
+                .nullable()
+                .int16(),
         ],
     )?;
     let icon_name = app_icon_name(settings);
@@ -1103,16 +1148,12 @@ fn create_shortcut_table(
         let component = bindings
             .executables
             .get(executable.file_name())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Executable `{}` has no component", executable.name())
-            })?
+            .ok_or_else(|| anyhow::anyhow!("Executable `{}` has no component", executable.name()))?
             .clone();
         let file_key = bindings
             .file_keys
             .get(executable.file_name())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Executable `{}` has no file key", executable.name())
-            })?
+            .ok_or_else(|| anyhow::anyhow!("Executable `{}` has no file key", executable.name()))?
             .clone();
         let display_name = executable
             .display_name()
@@ -1134,13 +1175,13 @@ fn create_shortcut_table(
                 optional_string(description),
                 msi::Value::Null, // Hotkey
                 msi::Value::Str(icon_name.clone()),
-                msi::Value::Int(0),    // IconIndex
-                msi::Value::Null,      // ShowCmd
+                msi::Value::Int(0),                        // IconIndex
+                msi::Value::Null,                          // ShowCmd
                 msi::Value::Str("INSTALLDIR".to_string()), // WkDir
-                msi::Value::Null,      // DisplayResourceDLL
-                msi::Value::Null,      // DisplayResourceId
-                msi::Value::Null,      // DescriptionResourceDLL
-                msi::Value::Null,      // DescriptionResourceId
+                msi::Value::Null,                          // DisplayResourceDLL
+                msi::Value::Null,                          // DisplayResourceId
+                msi::Value::Null,                          // DescriptionResourceDLL
+                msi::Value::Null,                          // DescriptionResourceId
             ]);
         }
     }
@@ -1165,7 +1206,7 @@ fn create_create_folder_table(
     package.create_table(
         "CreateFolder",
         vec![
-            msi::Column::build("CreateFolder")
+            msi::Column::build("Directory_")
                 .primary_key()
                 .foreign_key("Directory", 1)
                 .id_string(72),
@@ -1729,8 +1770,22 @@ fn create_app_icon<W: Write>(writer: &mut W, settings: &Settings) -> crate::Resu
             return Ok(());
         }
     }
+    // Encode PNG (and other formats supported by `image`) as a real ICO.
+    for icon_path in settings.icon_files() {
+        let icon_path = icon_path?;
+        if icon_path.extension() == Some(OsStr::new("png")) {
+            use image::ImageEncoder;
+            let image = image::open(&icon_path)?;
+            image::codecs::ico::IcoEncoder::new(writer).write_image(
+                image.as_bytes(),
+                image.width(),
+                image.height(),
+                image.color().into(),
+            )?;
+            return Ok(());
+        }
+    }
     // TODO: convert svg to appropriate format?
-    // TODO: Convert from other formats.
     Ok(())
 }
 
@@ -1828,7 +1883,10 @@ mod tests {
         }
         let shortcut_dirs = column(&mut package, "Shortcut", 1);
         assert_eq!(
-            shortcut_dirs.iter().filter(|dir| *dir == "ProgramMenuDir").count(),
+            shortcut_dirs
+                .iter()
+                .filter(|dir| *dir == "ProgramMenuDir")
+                .count(),
             2
         );
         assert_eq!(
@@ -1839,14 +1897,22 @@ mod tests {
             2
         );
         let shortcut_targets = column(&mut package, "Shortcut", 4);
-        assert!(shortcut_targets.iter().any(|target| target == "[#multibin.exe]"));
+        assert!(
+            shortcut_targets
+                .iter()
+                .any(|target| target == "[#multibin.exe]")
+        );
         assert!(
             shortcut_targets
                 .iter()
                 .any(|target| target == "[#multibin_tool.exe]")
         );
         // The non-GUI executable gets no shortcut of its own.
-        assert!(!shortcut_targets.iter().any(|target| target.contains("helper")));
+        assert!(
+            !shortcut_targets
+                .iter()
+                .any(|target| target.contains("helper"))
+        );
 
         // The Start Menu subfolder is created and removed again.
         let directories = column(&mut package, "Directory", 0);

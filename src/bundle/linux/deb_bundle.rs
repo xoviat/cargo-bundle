@@ -22,7 +22,7 @@ use crate::bundle::{
     Settings, common,
     linux::{
         DesktopFileOptions, create_file_with_data, generate_desktop_files, generate_icon_files,
-        generate_md5sum, render_maintainer_scripts, generate_unit_files, install_icon_files,
+        generate_md5sum, generate_unit_files, install_icon_files, render_maintainer_scripts,
         tar_and_gzip_dir, total_dir_size,
     },
 };
@@ -75,9 +75,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
                 executable.file_name(),
                 &data_dir,
             )
-            .with_context(|| {
-                format!("Failed to create icon files for `{}`", executable.name())
-            })?;
+            .with_context(|| format!("Failed to create icon files for `{}`", executable.name()))?;
         }
     }
     generate_desktop_files(settings, &data_dir, &DesktopFileOptions::default())

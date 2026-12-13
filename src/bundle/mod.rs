@@ -52,10 +52,7 @@ pub fn bundle_project(settings: Settings) -> crate::Result<Vec<PathBuf>> {
 /// Fails early, with an actionable message, when a requested input file is
 /// missing, and warns when a configured section cannot be honoured by the
 /// formats that are about to be produced.
-fn validate_bundle_inputs(
-    settings: &Settings,
-    package_types: &[PackageType],
-) -> crate::Result<()> {
+fn validate_bundle_inputs(settings: &Settings, package_types: &[PackageType]) -> crate::Result<()> {
     // Configuration errors are reported before missing-file errors, so that
     // an impossible request is never masked by a build problem.
     validate_gui_support(settings, package_types)?;

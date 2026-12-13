@@ -278,9 +278,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
             let component = installfolder_components
                 .iter_mut()
                 .find(|component| component.id.as_deref() == Some(component_id.as_str()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Component `{component_id}` was not generated")
-                })?;
+                .ok_or_else(|| anyhow::anyhow!("Component `{component_id}` was not generated"))?;
             component
                 .service_install
                 .push(service_install_element(key, service));
@@ -1237,8 +1235,8 @@ mod tests {
         use clap::Parser;
 
         let cli = crate::Cli::try_parse_from(["cargo-bundle", "--format", "wxsmsi"]).unwrap();
-        let current_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/multi-bin");
+        let current_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi-bin");
         let settings = Settings::new(current_dir, &cli).unwrap();
         for executable in settings.executables() {
             if !executable.path().exists() {
@@ -1288,7 +1286,9 @@ mod tests {
             "exactly one service was configured"
         );
         assert!(
-            xml.contains(r#"<ServiceInstall Id="ServiceInstall_multibin_worker" Name="multibin-worker""#),
+            xml.contains(
+                r#"<ServiceInstall Id="ServiceInstall_multibin_worker" Name="multibin-worker""#
+            ),
             "{xml}"
         );
         assert!(
@@ -1312,9 +1312,7 @@ mod tests {
         let helper_component = xml
             .find("Id=\"multibin_helper_exe_Component\"")
             .expect("helper component missing");
-        let service_install = xml
-            .find("<ServiceInstall")
-            .expect("ServiceInstall missing");
+        let service_install = xml.find("<ServiceInstall").expect("ServiceInstall missing");
         assert!(
             service_install > helper_component,
             "the service must be declared on the component that hosts it"
