@@ -188,7 +188,8 @@ struct OsxSettings {
     dmg_background: Option<PathBuf>,
 }
 
-/// Windows Installer (`msi`) packaging configuration.
+/// Windows Installer packaging configuration, read by both the `msi` and
+/// `wxsmsi` formats.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct MsiSettings {
@@ -201,15 +202,49 @@ struct MsiSettings {
     /// services, since services cannot be installed per user.
     #[serde(default = "default_true")]
     elevate: bool,
+
+    /// The package's `UpgradeCode` GUID: the identity of the product line
+    /// that survives every version, which Windows Installer matches on when
+    /// `FindRelatedProducts` looks for an installed version to upgrade.
+    ///
+    /// Any UUID spelling is accepted (`with or without braces, hyphens or
+    /// urn:uuid:`).  When unset, the GUID is derived from the bundle name
+    /// and authors, which keeps it stable across releases as long as those
+    /// stay the same; set it explicitly to pin the UpgradeCode of a product
+    /// line that was fixed elsewhere.  Once set it must never change, or
+    /// new versions install side by side instead of upgrading.
+    #[serde(default, deserialize_with = "deserialize_upgrade_code")]
+    upgrade_code: Option<String>,
 }
 
 fn default_true() -> bool {
     true
 }
 
+/// Reads `upgrade_code` and rejects anything that is not a UUID, so a typo
+/// fails while the manifest is read rather than halfway through writing the
+/// installer.  The string is kept as written; the backends parse it.
+fn deserialize_upgrade_code<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw {
+        Some(raw) if uuid::Uuid::parse_str(&raw).is_err() => Err(serde::de::Error::custom(
+            format_args!("`upgrade_code` must be a UUID, got {raw:?}"),
+        )),
+        other => Ok(other),
+    }
+}
+
 impl Default for MsiSettings {
     fn default() -> Self {
-        Self { elevate: true }
+        Self {
+            elevate: true,
+            upgrade_code: None,
+        }
     }
 }
 
@@ -1552,6 +1587,25 @@ impl Settings {
             .is_none_or(|msi| msi.elevate)
     }
 
+    /// The `UpgradeCode` GUID configured in `[package.metadata.bundle.msi]`,
+    /// if any.  Both Windows Installer backends use it instead of deriving
+    /// one from the bundle name and authors, so a package can keep upgrading
+    /// a product line whose UpgradeCode was fixed elsewhere.  It must stay
+    /// the same for every release, or new versions install side by side
+    /// instead of upgrading.
+    ///
+    /// Parsing cannot fail here: the value was checked to be a UUID when the
+    /// manifest was read.
+    pub fn msi_upgrade_code(&self) -> Option<uuid::Uuid> {
+        self.bundle_settings
+            .msi
+            .as_ref()
+            .and_then(|msi| msi.upgrade_code.as_deref())
+            .map(str::parse)
+            .transpose()
+            .expect("`upgrade_code` is validated when the manifest is read")
+    }
+
     /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
     pub fn apple_signing_p12(&self) -> Option<&Path> {
         self.bundle_settings.apple_signing_p12.as_deref()
@@ -2124,5 +2178,33 @@ mod tests {
 
         // Unknown keys are rejected, like the other platform tables.
         assert!(toml::from_str::<BundleSettings>("[msi]\nnope = true").is_err());
+    }
+
+    /// `[package.metadata.bundle.msi] upgrade_code` pins the UpgradeCode of
+    /// the package.  It has to be a UUID - a typo fails while the manifest
+    /// is read - and every spelling Windows Installer accepts is accepted
+    /// here, kept exactly as written for the backends to format.
+    #[test]
+    fn parses_msi_upgrade_code() {
+        // Unset: the backends derive a GUID from the bundle identity.
+        let bundle: BundleSettings = toml::from_str("").unwrap();
+        assert!(bundle.msi.is_none_or(|msi| msi.upgrade_code.is_none()));
+
+        let configured = "7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E";
+        let braced = format!("{{{configured}}}");
+        let urn = format!("urn:uuid:{}", configured.to_lowercase());
+        for spelling in [configured, braced.as_str(), urn.as_str()] {
+            let bundle: BundleSettings =
+                toml::from_str(&format!("[msi]\nupgrade_code = \"{spelling}\"")).unwrap();
+            assert_eq!(
+                bundle.msi.unwrap().upgrade_code.as_deref(),
+                Some(spelling),
+                "the GUID must be kept as it was written"
+            );
+        }
+
+        // Anything that is not a UUID is rejected when the manifest is read.
+        assert!(toml::from_str::<BundleSettings>("[msi]\nupgrade_code = \"not-a-uuid\"").is_err());
+        assert!(toml::from_str::<BundleSettings>("[msi]\nupgrade_code = 7").is_err());
     }
 }

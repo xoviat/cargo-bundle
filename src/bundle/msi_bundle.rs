@@ -244,9 +244,14 @@ const UPGRADE_ACTION_PROPERTY: &str = "RELATEDPRODUCTS";
 //
 // The UpgradeCode identifies the product line across versions and is what
 // `FindRelatedProducts` matches on, so it must stay stable for the lifetime
-// of the product: it is derived from the bundle identity alone.  The seed
-// matches the `wxsmsi` backend so both formats agree on the UpgradeCode.
+// of the product: an explicitly configured `[package.metadata.bundle.msi]
+// upgrade_code` is used verbatim, otherwise the GUID is derived from the
+// bundle identity alone.  The derived seed matches the `wxsmsi` backend so
+// both formats agree on the UpgradeCode.
 fn generate_upgrade_code(settings: &Settings) -> Uuid {
+    if let Some(upgrade_code) = settings.msi_upgrade_code() {
+        return upgrade_code;
+    }
     let namespace = Uuid::from_bytes(UUID_NAMESPACE);
     let product_name = settings.bundle_name();
     let manufacturer = settings
@@ -2162,6 +2167,16 @@ mod tests {
         let upgrade_code =
             property(&mut package, "UpgradeCode").expect("UpgradeCode property missing");
 
+        // With no `upgrade_code` configured, the GUID is derived from the
+        // bundle name and its authors - the identity that must not change
+        // while the product line is alive.
+        let derived = Uuid::new_v5(&Uuid::from_bytes(UUID_NAMESPACE), b"MultiBinMultiBin");
+        assert_eq!(
+            upgrade_code,
+            format!("{{{derived}}}").to_uppercase(),
+            "the UpgradeCode must be derived from the bundle identity"
+        );
+
         // The Upgrade table is what FindRelatedProducts matches on.
         assert!(package.has_table("Upgrade"), "Upgrade table missing");
         let upgrade_rows: Vec<_> = package
@@ -2253,6 +2268,38 @@ mod tests {
             property(&mut package, "ALLUSERS"),
             None,
             "elevate = false must not set ALLUSERS"
+        );
+    }
+
+    /// `[package.metadata.bundle.msi] upgrade_code` pins the UpgradeCode
+    /// instead of deriving one from the name and authors: both the
+    /// `UpgradeCode` property and the `Upgrade` row must carry exactly the
+    /// configured GUID, or the package would stop recognising the versions
+    /// it is meant to upgrade.
+    #[test]
+    fn msi_honours_a_configured_upgrade_code() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings_in("msi-upgrade-code", "msi");
+        let paths = bundle_project(&settings).unwrap();
+        let msi_path = paths.first().expect("expected an MSI bundle");
+        let mut package = msi::open(msi_path).unwrap();
+
+        let configured = "{7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E}";
+        assert_eq!(
+            property(&mut package, "UpgradeCode").as_deref(),
+            Some(configured),
+            "the UpgradeCode property must be the configured GUID"
+        );
+
+        let rows: Vec<_> = package
+            .select_rows(msi::Select::table("Upgrade"))
+            .unwrap()
+            .collect();
+        assert_eq!(rows.len(), 1, "expected exactly one Upgrade row");
+        assert_eq!(
+            cell(&rows[0], 0),
+            configured,
+            "the Upgrade row must match the configured UpgradeCode"
         );
     }
 

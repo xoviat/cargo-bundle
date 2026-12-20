@@ -1,0 +1,24 @@
+[package]
+name = "upgradecode"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture package with a pinned Windows Installer UpgradeCode"
+
+# Detach from the repository's workspace so `cargo metadata` can run on this
+# manifest on its own.
+[workspace]
+
+[[bin]]
+name = "upgradecode"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.upgradecode"
+name = "UpgradeCode"
+short_description = "A fixture with a pinned UpgradeCode"
+bins = ["upgradecode"]
+
+# Pin the UpgradeCode instead of deriving one from the name and authors, so
+# the package keeps upgrading a product line fixed elsewhere.
+[package.metadata.bundle.msi]
+upgrade_code = "7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E"

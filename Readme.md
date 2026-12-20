@@ -228,6 +228,34 @@ These settings are used only when bundling `deb` packages.
   libraries) that this package depends on to be installed.  If present, this
   forms the `Depends:` field of the `deb` package control file.
 
+### Windows-specific settings
+
+These settings are used only when bundling `msi` and `wxsmsi` packages and
+belong in `[package.metadata.bundle.msi]`.
+
+```toml
+[package.metadata.bundle.msi]
+# Per-machine install with a UAC prompt (the default); `false` installs per
+# user without prompting.
+elevate = false
+# Pin the product line's UpgradeCode instead of deriving one.
+upgrade_code = "7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E"
+```
+
+* `elevate`: [OPTIONAL] Whether installation requires elevation (a UAC prompt).
+  Defaults to `true`, which writes a per-machine install (`ALLUSERS=1`) that
+  Windows Installer runs elevated.  `false` writes a per-user install that runs
+  without prompting — only sensible for bundles that need neither machine-wide
+  paths nor services, since services cannot be installed per user.
+* `upgrade_code`: [OPTIONAL] The package's `UpgradeCode` GUID: the identity of
+  the product line that survives every version, which Windows Installer matches
+  on when it looks for an installed version to upgrade.  Any UUID spelling is
+  accepted (`with or without braces, hyphens or urn:uuid:`).  When unset, the
+  GUID is derived from the bundle name and authors, so it stays stable across
+  releases as long as those do not change; set it explicitly to pin an
+  UpgradeCode that was fixed elsewhere.  Once set it must never change, or new
+  versions install side by side instead of upgrading.
+
 ### Services
 
 `[package.metadata.bundle.services.<key>]` declares a service that the installer manages.

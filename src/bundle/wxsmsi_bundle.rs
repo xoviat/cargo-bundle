@@ -90,7 +90,13 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| product_name.to_string());
     let name = product_name.to_string() + manufacturer.as_str();
-    let upgrade_code = uuid::Uuid::new_v5(&UUID_NAMESPACE, name.as_bytes())
+    // An explicitly configured `[package.metadata.bundle.msi] upgrade_code`
+    // pins the UpgradeCode; otherwise derive one that stays stable for the
+    // lifetime of the product.  Keep this in step with the `msi` backend so
+    // both formats agree on the UpgradeCode.
+    let upgrade_code = settings
+        .msi_upgrade_code()
+        .unwrap_or_else(|| uuid::Uuid::new_v5(&UUID_NAMESPACE, name.as_bytes()))
         .to_string()
         .to_uppercase();
 
@@ -1232,11 +1238,18 @@ mod tests {
     /// Settings for the `multi-bin` fixture, with the dummy executables that
     /// `CARGO_BUNDLE_SKIP_BUILD` expects already in place.
     fn fixture_settings() -> Settings {
+        fixture_settings_in("multi-bin")
+    }
+
+    /// Settings for the named fixture under `tests/fixtures`, with the dummy
+    /// executables that `CARGO_BUNDLE_SKIP_BUILD` expects already in place.
+    fn fixture_settings_in(fixture: &str) -> Settings {
         use clap::Parser;
 
         let cli = crate::Cli::try_parse_from(["cargo-bundle", "--format", "wxsmsi"]).unwrap();
-        let current_dir =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi-bin");
+        let current_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
         let settings = Settings::new(current_dir, &cli).unwrap();
         for executable in settings.executables() {
             if !executable.path().exists() {
@@ -1323,6 +1336,25 @@ mod tests {
         assert!(
             xml.contains(r#"Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="0""#),
             "{xml}"
+        );
+    }
+
+    /// `[package.metadata.bundle.msi] upgrade_code` pins the `UpgradeCode`
+    /// the document declares instead of deriving one, so the WiX package
+    /// keeps upgrading the same product line as the `msi` backend does.
+    #[test]
+    fn wix_document_carries_a_configured_upgrade_code() {
+        let settings = fixture_settings_in("msi-upgrade-code");
+        let wxs_path = settings
+            .project_out_directory()
+            .join("bundle/wxsmsi/upgrade-code.wxs");
+        std::fs::create_dir_all(wxs_path.parent().unwrap()).unwrap();
+        generate_wxs_file(&wxs_path, &settings).unwrap();
+        let xml = std::fs::read_to_string(&wxs_path).unwrap();
+
+        assert!(
+            xml.contains(r#"UpgradeCode="7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E""#),
+            "the configured UpgradeCode must be written to the document:\n{xml}"
         );
     }
 }
