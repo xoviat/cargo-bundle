@@ -218,7 +218,7 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
         signing_cert: &CapturedX509Certificate,
         time_stamp_url: Option<&Url>,
         certificates: impl Iterator<Item = CapturedX509Certificate>,
-        signing_time: Option<chrono::DateTime<chrono::Utc>>,
+        signing_time: Option<jiff::Timestamp>,
     ) -> Result<(), AppleCodesignError> {
         let main_cd = self
             .code_directory()
@@ -298,7 +298,10 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
             .certificates(certificates);
 
         let builder = if let Some(time) = signing_time {
-            info!("Using signing time {}", time.to_rfc3339());
+            info!(
+                "Using signing time {}",
+                time.display_with_offset(jiff::tz::Offset::UTC)
+            );
             builder.signing_time(time.into())
         } else {
             builder

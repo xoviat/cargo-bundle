@@ -300,7 +300,7 @@ pub struct SigningSettings<'key> {
     signing_key: Option<(&'key dyn KeyInfoSigner, CapturedX509Certificate)>,
     certificates: Vec<CapturedX509Certificate>,
     time_stamp_url: Option<Url>,
-    signing_time: Option<chrono::DateTime<chrono::Utc>>,
+    signing_time: Option<jiff::Timestamp>,
     path_exclusion_patterns: Vec<Pattern>,
     shallow: bool,
     for_notarization: bool,
@@ -444,14 +444,14 @@ impl<'key> SigningSettings<'key> {
     /// Obtain the signing time to embed in signatures.
     ///
     /// If None, the current time at the time of signing is used.
-    pub fn signing_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn signing_time(&self) -> Option<jiff::Timestamp> {
         self.signing_time
     }
 
     /// Set the signing time to embed in signatures.
     ///
     /// If not called, the current time at time of signing will be used.
-    pub fn set_signing_time(&mut self, time: chrono::DateTime<chrono::Utc>) {
+    pub fn set_signing_time(&mut self, time: jiff::Timestamp) {
         self.signing_time = Some(time);
     }
 

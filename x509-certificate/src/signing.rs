@@ -186,7 +186,13 @@ impl Signer<Signature> for InMemorySigningKeyPair {
                 Ok(signature.into())
             }
             Self::Ecdsa(kp) => Ok(Signature::from(kp.key.sign(msg))),
-            Self::Ed25519(kp) => Ok(Signature::from(kp.key.sign(msg).to_bytes().to_vec())),
+            Self::Ed25519(kp) => {
+                // ed25519-dalek 3 implements `signature` 3's `Signer`, not the
+                // `signature` 2 trait this impl is written against.
+                use ed25519_dalek::Signer as _;
+
+                Ok(Signature::from(kp.key.sign(msg).to_bytes().to_vec()))
+            }
         }
     }
 }
@@ -361,9 +367,13 @@ impl InMemorySigningKeyPair {
                 let mut seed = [0u8; 32];
                 rng.fill_bytes(&mut seed);
 
-                ed25519_dalek::SigningKey::from_bytes(&seed)
+                let document = ed25519_dalek::SigningKey::from_bytes(&seed)
                     .to_pkcs8_der()
-                    .map_err(|_| Error::KeyPairGenerationError)?
+                    .map_err(|_| Error::KeyPairGenerationError)?;
+
+                // ed25519-dalek 3 vendors a newer `der` than this crate uses, so
+                // re-wrap the encoded key in this crate's `SecretDocument`.
+                SecretDocument::try_from(document.as_bytes())?
             }
             KeyAlgorithm::Ecdsa(EcdsaCurve::Secp256r1) => {
                 use p256::pkcs8::EncodePrivateKey;

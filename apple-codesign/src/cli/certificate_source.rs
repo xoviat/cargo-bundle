@@ -95,7 +95,8 @@ impl SigningCertificates {
             if !cert.time_constraints_valid(None) {
                 warn!(
                     "signing certificate expired as of {}; signatures may not be valid",
-                    cert.validity_not_after().to_rfc3339()
+                    cert.validity_not_after()
+                        .display_with_offset(jiff::tz::Offset::UTC)
                 );
             }
 

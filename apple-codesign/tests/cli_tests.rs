@@ -181,6 +181,8 @@ fn download_coreutils_artifact(
 
             let archive_name = archive
                 .file_names()
+                // zip 9 yields a fallible iterator over the entry names.
+                .filter_map(|name| name.ok())
                 .find(|f| f.ends_with(multicall_filename))
                 .ok_or_else(|| anyhow!("could not find multicall binary in zip file"))?
                 .to_string();
@@ -253,6 +255,16 @@ fn cli_tests() {
     let coreutils_bin = coreutils_multicall.parent().unwrap();
 
     let cases = TestCases::new();
+
+    // trycmd resolves a `$ rcodesign ...` step by guessing the target
+    // directory from this test binary's own location (it walks up from
+    // `target/<profile>/deps`).  Cargo now places test binaries under
+    // `target/<profile>/build/<pkg>/<hash>/out`, so that guess lands in a
+    // directory without `rcodesign` in it and every `rcodesign` step is
+    // silently skipped - leaving only the shell helper steps to run, which
+    // then fail because the files they operate on were never produced.
+    // Register the real path so the steps actually execute.
+    cases.register_bin("rcodesign", PathBuf::from(env!("CARGO_BIN_EXE_rcodesign")));
 
     for bin in COREUTILS_BINARIES {
         let mut bin_path = coreutils_bin.join(bin);

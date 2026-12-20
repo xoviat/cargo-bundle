@@ -41,10 +41,8 @@ version = "0.7.4"
 [dependencies.bytes]
 version = "1.8.0"
 
-[dependencies.chrono]
-version = "0.4.38"
-features = ["clock"]
-default-features = false
+[dependencies.jiff]
+version = "1"
 
 [dependencies.der]
 version = "0.7.9"
@@ -58,8 +56,8 @@ version = "0.4.3"
 
 # Vendored for cargo-bundle: `ring` replaced with the RustCrypto crates.
 [dependencies.ed25519-dalek]
-version = "2.2.0"
-features = ["pkcs8"]
+version = "3"
+features = ["pkcs8", "alloc"]
 
 [dependencies.p256]
 version = "0.13.2"

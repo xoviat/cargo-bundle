@@ -1355,7 +1355,7 @@ pub fn create_self_signed_code_signing_certificate(
     team_id: &str,
     person_name: &str,
     country: &str,
-    validity_duration: chrono::Duration,
+    validity_duration: jiff::SignedDuration,
 ) -> Result<(CapturedX509Certificate, InMemorySigningKeyPair), AppleCodesignError> {
     let mut builder = X509CertificateBuilder::default();
 
@@ -1406,7 +1406,7 @@ mod tests {
                 "team1",
                 "Joe Developer",
                 "US",
-                chrono::Duration::hours(1),
+                jiff::SignedDuration::from_hours(1),
             )
             .unwrap();
         }
@@ -1420,7 +1420,7 @@ mod tests {
             "team2",
             "Joe Developer",
             "US",
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
     }
@@ -1434,7 +1434,7 @@ mod tests {
                 "team",
                 "Joe Developer",
                 "Wakanda",
-                chrono::Duration::hours(1),
+                jiff::SignedDuration::from_hours(1),
             )
             .unwrap();
         }
@@ -1449,7 +1449,7 @@ mod tests {
                 "team",
                 "Joe Developer",
                 "US",
-                chrono::Duration::hours(1),
+                jiff::SignedDuration::from_hours(1),
             )
             .unwrap();
 
@@ -1480,7 +1480,7 @@ mod tests {
             "team",
             "Joe Developer",
             "US",
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
 

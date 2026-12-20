@@ -39,13 +39,22 @@ pub fn setup_example_binary(name: &str) {
         .join("target/debug");
     fs::create_dir_all(&bin_dir).unwrap();
     let bin_path = executable_path(&bin_dir, name);
+
     #[cfg(target_os = "macos")]
-    {
-        // macOS copies the binary into the .app; use a for realsies Mach-O so the copy runs.
-        fs::copy(cargo_bundle_bin(), &bin_path).unwrap();
-    }
+    // macOS copies the binary into the .app; use a for realsies Mach-O so the copy runs.
+    let contents = fs::read(cargo_bundle_bin()).unwrap();
     #[cfg(not(target_os = "macos"))]
-    {
-        fs::write(&bin_path, b"dummy binary content").unwrap();
+    let contents = b"dummy binary content".to_vec();
+
+    fs::write(&bin_path, &contents).unwrap();
+
+    // `cargo bundle` names the artifact after the OS the bundle format targets
+    // rather than the host's, so a `deb` bundle produced on Windows looks for
+    // `name` instead of `name.exe`.  Seed that name as well so the fixture
+    // satisfies both lookups: `--binary-path` resolves the host-suffixed name
+    // explicitly, while a plain bundle resolves the format-suffixed one.
+    let format_expected = bin_dir.join(name);
+    if format_expected != bin_path {
+        fs::write(&format_expected, &contents).unwrap();
     }
 }

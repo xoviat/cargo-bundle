@@ -42,9 +42,8 @@ version = "0.7.4"
 [dependencies.bytes]
 version = "1.8.0"
 
-[dependencies.chrono]
-version = "0.4.38"
-default-features = false
+[dependencies.jiff]
+version = "1"
 
 [dependencies.getrandom]
 version = "0.2.17"

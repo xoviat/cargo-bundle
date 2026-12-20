@@ -52,7 +52,7 @@ fn write_identity(path: &Path) {
         "TESTTEAM01",
         "cargo-bundle test",
         "US",
-        chrono::Duration::hours(1),
+        jiff::SignedDuration::from_hours(1),
     )
     .unwrap();
     let pfx = p12::PFX::new(

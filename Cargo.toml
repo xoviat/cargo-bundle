@@ -52,7 +52,7 @@ sha2 = "0.11"
 ar = "0.9.0"
 cab = "0.6.0"
 cargo_metadata = "0.23.1"
-chrono = "0.4.46"
+jiff = "1"
 clap = { version = "4.6.10", features = ["derive", "wrap_help", "cargo"] }
 dirs = "7.0.0"
 glob = "0.3.4"
@@ -70,14 +70,14 @@ reqwest = { version = "0.13.5", features = [
 ], default-features = false }
 tempfile = "3.27.0"
 resvg = "0.51"
-serde = "1.0.230"
-serde_derive = "1.0.230"
+# The `derive` feature provides the `Serialize`/`Deserialize` derive macros;
+# a separate `serde_derive` dependency is not required.
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 strsim = "0.11.1"
 tar = "0.4.46"
 target_build_utils = "0.3.1"
 term = "1.2.1"
-tiff = "0.11.3"
 uuid = { version = "1.29.3", features = ["v5"] }
 walkdir = "3.1.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
@@ -101,13 +101,16 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 [target.'cfg(unix)'.dependencies]
 alias_record = "0.3.0"
 ds_parser = "0.4.0"
+# Only needed by `bundle::dmg_finder`'s `.background.tiff` writer.
+tiff = "0.11.3"
 
 # Only used by the AppImage bundler's `ld.so.cache` reader on Linux hosts.
 [target.'cfg(target_os = "linux")'.dependencies]
 ld-so-cache = "0.1.0"
 
+# `resvg` is already a regular dependency: the SVG renderer is used by the
+# macOS, DMG, AppImage and Windows bundlers alike.
 [target.'cfg(target_os = "windows")'.dependencies]
-resvg = "0.51"
 winres-edit = "0.2.0"
 
 [dev-dependencies]

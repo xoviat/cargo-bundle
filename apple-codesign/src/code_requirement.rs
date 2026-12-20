@@ -31,7 +31,7 @@ use {
         error::AppleCodesignError,
     },
     bcder::Oid,
-    chrono::TimeZone,
+    jiff::Timestamp,
     scroll::{IOwrite, Pread},
     std::{
         borrow::Cow,
@@ -1000,10 +1000,7 @@ impl MatchType {
 
                 Ok((
                     CodeRequirementMatchExpression::On(
-                        chrono::Utc
-                            .timestamp_opt(value, 0)
-                            .single()
-                            .ok_or(AppleCodesignError::BadTime)?,
+                        Timestamp::from_second(value).map_err(|_| AppleCodesignError::BadTime)?,
                     ),
                     &data[8..],
                 ))
@@ -1013,10 +1010,7 @@ impl MatchType {
 
                 Ok((
                     CodeRequirementMatchExpression::Before(
-                        chrono::Utc
-                            .timestamp_opt(value, 0)
-                            .single()
-                            .ok_or(AppleCodesignError::BadTime)?,
+                        Timestamp::from_second(value).map_err(|_| AppleCodesignError::BadTime)?,
                     ),
                     &data[8..],
                 ))
@@ -1026,10 +1020,7 @@ impl MatchType {
 
                 Ok((
                     CodeRequirementMatchExpression::After(
-                        chrono::Utc
-                            .timestamp_opt(value, 0)
-                            .single()
-                            .ok_or(AppleCodesignError::BadTime)?,
+                        Timestamp::from_second(value).map_err(|_| AppleCodesignError::BadTime)?,
                     ),
                     &data[8..],
                 ))
@@ -1039,10 +1030,7 @@ impl MatchType {
 
                 Ok((
                     CodeRequirementMatchExpression::OnOrBefore(
-                        chrono::Utc
-                            .timestamp_opt(value, 0)
-                            .single()
-                            .ok_or(AppleCodesignError::BadTime)?,
+                        Timestamp::from_second(value).map_err(|_| AppleCodesignError::BadTime)?,
                     ),
                     &data[8..],
                 ))
@@ -1052,10 +1040,7 @@ impl MatchType {
 
                 Ok((
                     CodeRequirementMatchExpression::OnOrAfter(
-                        chrono::Utc
-                            .timestamp_opt(value, 0)
-                            .single()
-                            .ok_or(AppleCodesignError::BadTime)?,
+                        Timestamp::from_second(value).map_err(|_| AppleCodesignError::BadTime)?,
                     ),
                     &data[8..],
                 ))
@@ -1132,27 +1117,27 @@ pub enum CodeRequirementMatchExpression<'a> {
     /// Timestamp value equivalent.
     ///
     /// `= timestamp "<timestamp>"`
-    On(chrono::DateTime<chrono::Utc>),
+    On(Timestamp),
 
     /// Timestamp value before.
     ///
     /// `< timestamp "<timestamp>"`
-    Before(chrono::DateTime<chrono::Utc>),
+    Before(Timestamp),
 
     /// Timestamp value after.
     ///
     /// `> timestamp "<timestamp>"`
-    After(chrono::DateTime<chrono::Utc>),
+    After(Timestamp),
 
     /// Timestamp value equivalent or before.
     ///
     /// `<= timestamp "<timestamp>"`
-    OnOrBefore(chrono::DateTime<chrono::Utc>),
+    OnOrBefore(Timestamp),
 
     /// Timestamp value equivalent or after.
     ///
     /// `>= timestamp "<timestamp>"`
-    OnOrAfter(chrono::DateTime<chrono::Utc>),
+    OnOrAfter(Timestamp),
 
     /// Value is absent.
     ///
@@ -1232,11 +1217,11 @@ impl<'a> CodeRequirementMatchExpression<'a> {
             Self::GreaterThan(value) => value.write_encoded(dest)?,
             Self::LessThanEqual(value) => value.write_encoded(dest)?,
             Self::GreaterThanEqual(value) => value.write_encoded(dest)?,
-            Self::On(value) => dest.iowrite_with(value.timestamp(), scroll::BE)?,
-            Self::Before(value) => dest.iowrite_with(value.timestamp(), scroll::BE)?,
-            Self::After(value) => dest.iowrite_with(value.timestamp(), scroll::BE)?,
-            Self::OnOrBefore(value) => dest.iowrite_with(value.timestamp(), scroll::BE)?,
-            Self::OnOrAfter(value) => dest.iowrite_with(value.timestamp(), scroll::BE)?,
+            Self::On(value) => dest.iowrite_with(value.as_second(), scroll::BE)?,
+            Self::Before(value) => dest.iowrite_with(value.as_second(), scroll::BE)?,
+            Self::After(value) => dest.iowrite_with(value.as_second(), scroll::BE)?,
+            Self::OnOrBefore(value) => dest.iowrite_with(value.as_second(), scroll::BE)?,
+            Self::OnOrAfter(value) => dest.iowrite_with(value.as_second(), scroll::BE)?,
             Self::Absent => {}
         }
 
@@ -1959,9 +1944,7 @@ mod test {
             els,
             CodeRequirements(vec![CodeRequirementExpression::InfoPlistKeyField(
                 "key".into(),
-                CodeRequirementMatchExpression::On(
-                    chrono::Utc.timestamp_opt(1616890416, 0).unwrap()
-                ),
+                CodeRequirementMatchExpression::On(Timestamp::from_second(1616890416).unwrap()),
             )])
         );
         assert!(data.is_empty());
@@ -1979,9 +1962,7 @@ mod test {
             els,
             CodeRequirements(vec![CodeRequirementExpression::InfoPlistKeyField(
                 "key".into(),
-                CodeRequirementMatchExpression::Before(
-                    chrono::Utc.timestamp_opt(1616890416, 0).unwrap()
-                ),
+                CodeRequirementMatchExpression::Before(Timestamp::from_second(1616890416).unwrap()),
             )])
         );
         assert!(data.is_empty());
@@ -1999,9 +1980,7 @@ mod test {
             els,
             CodeRequirements(vec![CodeRequirementExpression::InfoPlistKeyField(
                 "key".into(),
-                CodeRequirementMatchExpression::After(
-                    chrono::Utc.timestamp_opt(1616890416, 0).unwrap()
-                ),
+                CodeRequirementMatchExpression::After(Timestamp::from_second(1616890416).unwrap()),
             )])
         );
         assert!(data.is_empty());
@@ -2020,7 +1999,7 @@ mod test {
             CodeRequirements(vec![CodeRequirementExpression::InfoPlistKeyField(
                 "key".into(),
                 CodeRequirementMatchExpression::OnOrBefore(
-                    chrono::Utc.timestamp_opt(1616890416, 0).unwrap()
+                    Timestamp::from_second(1616890416).unwrap()
                 ),
             )])
         );
@@ -2040,7 +2019,7 @@ mod test {
             CodeRequirements(vec![CodeRequirementExpression::InfoPlistKeyField(
                 "key".into(),
                 CodeRequirementMatchExpression::OnOrAfter(
-                    chrono::Utc.timestamp_opt(1616890416, 0).unwrap()
+                    Timestamp::from_second(1616890416).unwrap()
                 ),
             )])
         );

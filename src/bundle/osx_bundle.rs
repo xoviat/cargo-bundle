@@ -185,7 +185,7 @@ fn create_info_plist(
     bundle_icon_file: Option<PathBuf>,
     settings: &Settings,
 ) -> crate::Result<()> {
-    let build_number = chrono::Utc::now().format("%Y%m%d.%H%M%S");
+    let build_number = jiff::fmt::strtime::format("%Y%m%d.%H%M%S", jiff::Timestamp::now())?;
     let file = &mut common::create_file(&bundle_dir.join("Info.plist"))?;
     write!(
         file,

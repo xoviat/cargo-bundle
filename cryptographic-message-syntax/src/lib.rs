@@ -954,7 +954,7 @@ impl TryFrom<&crate::asn1::rfc5652::SignerInfo> for SignerInfo {
                             .clone()
                             .decode(Time::take_from)?;
 
-                        let time = chrono::DateTime::from(time);
+                        let time = jiff::Timestamp::from(time);
 
                         Ok(time)
                     }
@@ -1024,7 +1024,7 @@ pub struct SignedAttributes {
     message_digest: Vec<u8>,
 
     /// The time the signature was created.
-    signing_time: Option<chrono::DateTime<chrono::Utc>>,
+    signing_time: Option<jiff::Timestamp>,
 
     /// The raw ASN.1 signed attributes.
     raw: crate::asn1::rfc5652::SignedAttributes,
@@ -1039,7 +1039,7 @@ impl SignedAttributes {
         &self.message_digest
     }
 
-    pub fn signing_time(&self) -> Option<&chrono::DateTime<chrono::Utc>> {
+    pub fn signing_time(&self) -> Option<&jiff::Timestamp> {
         self.signing_time.as_ref()
     }
 

@@ -279,7 +279,7 @@ pub struct CmsSigner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub signing_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub signing_time: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cdhash_plist: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

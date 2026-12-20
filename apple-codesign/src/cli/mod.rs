@@ -208,11 +208,13 @@ fn print_certificate_info(cert: &CapturedX509Certificate) -> Result<(), AppleCod
     );
     println!(
         "Not Valid Before:            {}",
-        cert.validity_not_before().to_rfc3339()
+        cert.validity_not_before()
+            .display_with_offset(jiff::tz::Offset::UTC)
     );
     println!(
         "Not Valid After:             {}",
-        cert.validity_not_after().to_rfc3339()
+        cert.validity_not_after()
+            .display_with_offset(jiff::tz::Offset::UTC)
     );
     if let Some(alg) = cert.key_algorithm() {
         println!("Key Algorithm:               {alg}");
@@ -552,7 +554,8 @@ impl CliCommand for GenerateSelfSignedCertificate {
 
         let profile = CertificateProfile::from_str(self.profile.as_str())?;
 
-        let validity_duration = chrono::Duration::days(self.validity_days);
+        let validity_duration =
+            jiff::SignedDuration::from_secs(self.validity_days.saturating_mul(86_400));
 
         let (cert, key_pair) = create_self_signed_code_signing_certificate(
             algorithm,
@@ -1537,10 +1540,9 @@ impl CliCommand for Sign {
         }
 
         if let Some(time) = &self.signing_time {
-            let time = chrono::DateTime::parse_from_rfc3339(time).map_err(|e| {
+            let time = time.parse::<jiff::Timestamp>().map_err(|e| {
                 AppleCodesignError::CliGeneralError(format!("invalid signing time format: {}", e))
             })?;
-            let time = time.with_timezone(&chrono::Utc);
             settings.set_signing_time(time);
         }
 
@@ -2430,7 +2432,13 @@ impl Subcommands {
 
 /// Sign and notarize Apple programs. See https://gregoryszorc.com/docs/apple-codesign/main/ for more docs
 #[derive(Parser)]
-#[command(author, version, arg_required_else_help = true)]
+// `term_width = 0` keeps help text unwrapped regardless of whether clap's
+// `wrap_help` feature is enabled.  This crate does not request that feature,
+// but building the workspace in a single cargo invocation unifies it in from
+// cargo-bundle, which would otherwise change `rcodesign`'s help output - and
+// therefore the trycmd fixtures that assert it - depending on whether tests
+// are run for one package or for the whole workspace.
+#[command(author, version, arg_required_else_help = true, term_width = 0)]
 struct Cli {
     /// Explicit configuration file to load.
     ///
