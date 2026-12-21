@@ -3,12 +3,12 @@
 [![Crates.io](https://img.shields.io/crates/v/cargo-bundle.svg)](https://crates.io/crates/cargo-bundle)
 [![Build Status](https://github.com/burtonageo/cargo-bundle/workflows/CI/badge.svg?branch=master)](https://github.com/burtonageo/cargo-bundle/actions?query=branch%3Amaster)
 
-Wrap Rust executables in OS-specific app bundles
+Wrap Rust and Go executables in OS-specific app bundles
 
 ## About
 
 `cargo-bundle` is a tool used to generate installers or app bundles for GUI
-executables built with `cargo`.  It can create `.app` bundles for Mac OS X and
+executables built with `cargo` or `go`.  It can create `.app` bundles for Mac OS X and
 iOS, `.deb` packages and `.AppImage` bundles for Linux, and `.msi` installers
 for Windows (note however that iOS and Windows support is still experimental).
 Support for creating `.rpm` packages (for Linux) and `.apk` packages (for
@@ -30,9 +30,43 @@ cross-compile and bundle an application for another OS, add an appropriate
 into a single universal binary with `lipo`, e.g.
 `cargo bundle -t aarch64-apple-darwin -t x86_64-apple-darwin`.
 
+## Go programs
+
+Go projects use the same `Cargo.toml` package and `[package.metadata.bundle]`
+metadata as Rust projects. Add a normal `go.mod` file and declare each Go main
+package as a `[[bin]]` target whose `path` names a `.go` file in that package:
+
+```toml
+[package]
+name = "my-go-app"
+version = "0.1.0"
+description = "My Go application"
+
+[[bin]]
+name = "my-go-app"
+path = "main.go"
+
+[package.metadata.bundle]
+identifier = "com.example.my-go-app"
+```
+
+When a selected target has a `.go` source, `cargo bundle` runs `go build`
+instead of `cargo build`. The compiler runs in the source file's parent
+directory, so all `.go` files in that main package are included. Multiple Go
+binaries work through the existing `bins` list and repeated `--bin` flags; a
+single bundle cannot mix Rust and Go executables.
+
+The existing output layout is preserved, including `target/debug`,
+`target/release`, target-triple directories, and universal macOS binaries.
+`--target` is translated to Go's `GOOS` and `GOARCH` environment variables.
+Cargo feature flags are not applicable to Go targets and are rejected. Go
+profile flags select the bundle output directory but are not passed to `go
+build`. Install Go on `PATH`, or set the `GO` environment variable to select a
+different Go compiler executable.
+
 If the executable has already been built, and you'd like to avoid rebuilding,
 or perhaps maintain a change you made against it, pass it with `--binary-path` to
-package it without running `cargo build` again. This is useful when a CI build
+package it without running the compiler again. This is useful when a CI build
 and packaging step are separate, or when another build system produced the
 executable. Cargo metadata is still read for the bundle manifest and selected
 `--bin`/`--example`; `--release`, `--profile`, and `--target` still select the
@@ -55,7 +89,7 @@ bundle; the input binary is not modified.
   -f, --format <FORMAT>      Which bundle format to produce [possible values: deb, ios, msi, wxsmsi, osx, rpm, appimage]
   -r, --release              Build a bundle from a target built in release mode
       --profile <NAME>       Build a bundle from a target build using the given profile
-      --binary-path <PATH>   Bundle this already-built executable instead of running `cargo build`
+      --binary-path <PATH>   Bundle this already-built executable instead of running the compiler
   -t, --target <TRIPLE>      Build a bundle for the target triple. May be repeated to combine several architectures into a universal binary (macOS only)
       --features <FEATURES>  Set crate features for the bundle. Eg: `--features "f1 f2"`
       --all-features         Build a bundle with all crate features

@@ -1,0 +1,29 @@
+[package]
+name = "go-app"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture Go applications bundled through Cargo metadata"
+authors = ["cargo-bundle tests"]
+
+# Detach from the repository's Rust workspace so cargo metadata can inspect
+# this metadata-only manifest independently.
+[workspace]
+
+# This manifest supplies package and bundle metadata only. The targets below
+# are Go main packages, so cargo-bundle invokes `go build` instead of Cargo.
+[[bin]]
+name = "go-app"
+path = "main.go"
+
+[[bin]]
+name = "go-helper"
+path = "cmd/helper/main.go"
+
+[package.metadata.bundle]
+name = "Go App"
+identifier = "com.example.go-app"
+short_description = "A Go application bundled by cargo-bundle"
+bins = ["go-app", "go-helper"]
+
+[package.metadata.bundle.bin.go-helper]
+short_description = "The Go helper application"

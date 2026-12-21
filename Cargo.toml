@@ -5,7 +5,7 @@ authors = ["George Burton <burtonageo@gmail.com>"]
 license = "MIT OR Apache-2.0"
 keywords = ["bundle", "cargo"]
 repository = "https://github.com/burtonageo/cargo-bundle"
-description = "Wrap rust executables in OS-specific app bundles"
+description = "Wrap Rust and Go executables in OS-specific app bundles"
 edition = "2024"
 readme = "Readme.md"
 

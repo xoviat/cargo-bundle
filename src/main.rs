@@ -27,7 +27,7 @@ fn about_info() -> String {
         "{}\n{}\n{}",
         version_info!(),
         clap::crate_authors!(", "),
-        "Bundle Rust executables into OS bundles",
+        "Bundle Rust and Go executables into OS bundles",
     )
 }
 
@@ -55,7 +55,7 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", conflicts_with = "release")]
     pub profile: Option<String>,
 
-    /// Bundle this already-built executable instead of running `cargo build`
+    /// Bundle this already-built executable instead of running the compiler
     #[arg(long, value_name = "PATH")]
     pub binary_path: Option<PathBuf>,
 
@@ -81,9 +81,10 @@ pub struct Cli {
     pub package: Option<String>,
 }
 
-/// Runs `cargo build` to make sure the binary file is up-to-date.
+/// Compiles the project to make sure its binaries are up-to-date.
 ///
-/// When several target triples were requested, builds each one and then
+/// Rust targets use `cargo build`; targets whose sources end in `.go` use
+/// `go build`.  When several target triples were requested, builds each one and then
 /// combines the resulting binaries into a universal binary with `lipo`.
 fn build_project_if_unbuilt(settings: &Settings) -> crate::Result<()> {
     if settings.uses_prebuilt_binary() {
@@ -98,7 +99,11 @@ fn build_project_if_unbuilt(settings: &Settings) -> crate::Result<()> {
         triples.push(None);
     }
     for triple in triples {
-        build_target(settings, triple)?;
+        if settings.uses_go_compiler() {
+            build_go_target(settings, triple)?;
+        } else {
+            build_target(settings, triple)?;
+        }
     }
     combine_universal_binary(settings)?;
     Ok(())
@@ -156,6 +161,111 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
         );
     }
     Ok(())
+}
+
+/// Runs `go build` once for every executable in a Go bundle.  Each Cargo
+/// `[[bin]]` target points at a `.go` file; building its parent package
+/// includes the other source files in that package as well.
+fn build_go_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> {
+    if settings.features().is_some() || settings.all_features() || settings.no_default_features() {
+        anyhow::bail!(
+            "--features, --all-features, and --no-default-features are only supported \
+             for Rust targets"
+        );
+    }
+
+    for executable in settings.executables() {
+        let source_path = executable.source_path().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No Cargo target source was found for Go executable `{}`",
+                executable.name()
+            )
+        })?;
+        if !source_path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("go"))
+        {
+            anyhow::bail!(
+                "Cannot mix Rust and Go executables in one bundle: `{}` does not name a .go source",
+                executable.name()
+            );
+        }
+        let source_dir = source_path.parent().ok_or_else(|| {
+            anyhow::anyhow!("Go source path {source_path:?} has no parent directory")
+        })?;
+        let output_path = if triple.is_some() && !executable.universal_input_paths().is_empty() {
+            let target_index = settings
+                .target_triples()
+                .position(|candidate| Some(candidate) == triple)
+                .expect("target triple came from settings");
+            &executable.universal_input_paths()[target_index]
+        } else {
+            executable.path()
+        };
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut go =
+            process::Command::new(env::var_os("GO").unwrap_or_else(|| OsString::from("go")));
+        go.current_dir(source_dir)
+            .arg("build")
+            .arg("-o")
+            .arg(output_path)
+            .arg(".");
+        if let Some(triple) = triple {
+            let (goos, goarch) = go_target_environment(triple)?;
+            go.env("GOOS", goos).env("GOARCH", goarch);
+        }
+        let status = go.status().map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to run `go build` for `{}`: {error}",
+                executable.name()
+            )
+        })?;
+        if !status.success() {
+            anyhow::bail!(
+                "Result of `go build` operation for `{}` was unsuccessful: {status}",
+                executable.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Translate the Rust target triple into Go's GOOS/GOARCH pair.
+fn go_target_environment(triple: &str) -> crate::Result<(&'static str, &'static str)> {
+    let info = target_build_utils::TargetInfo::from_str(triple)?;
+    let goos = match info.target_os() {
+        "macos" | "darwin" => "darwin",
+        "windows" => "windows",
+        "linux" => "linux",
+        "android" => "android",
+        "ios" => "ios",
+        "freebsd" => "freebsd",
+        "netbsd" => "netbsd",
+        "openbsd" => "openbsd",
+        "dragonfly" => "dragonfly",
+        "solaris" => "solaris",
+        "aix" => "aix",
+        "plan9" => "plan9",
+        "wasi" => "wasip1",
+        os => anyhow::bail!("Go does not support target operating system `{os}`"),
+    };
+    let goarch = match info.target_arch() {
+        "x86_64" => "amd64",
+        "x86" | "i686" => "386",
+        "aarch64" | "arm64" => "arm64",
+        "arm" => "arm",
+        "powerpc64" => "ppc64",
+        "powerpc64le" => "ppc64le",
+        "riscv64" => "riscv64",
+        "s390x" => "s390x",
+        "loongarch64" => "loong64",
+        "wasm32" => "wasm",
+        arch => anyhow::bail!("Go does not support target architecture `{arch}`"),
+    };
+    Ok((goos, goarch))
 }
 
 /// Adds `--bin` arguments for the shipped executables that cargo would not
@@ -233,5 +343,26 @@ fn main() {
     if let Err(error) = run() {
         bundle::print_error(&error).unwrap();
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::go_target_environment;
+
+    #[test]
+    fn rust_targets_map_to_go_os_and_architecture() {
+        assert_eq!(
+            go_target_environment("x86_64-pc-windows-msvc").unwrap(),
+            ("windows", "amd64")
+        );
+        assert_eq!(
+            go_target_environment("aarch64-apple-darwin").unwrap(),
+            ("darwin", "arm64")
+        );
+        assert_eq!(
+            go_target_environment("i686-unknown-linux-gnu").unwrap(),
+            ("linux", "386")
+        );
     }
 }

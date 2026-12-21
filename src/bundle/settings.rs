@@ -724,6 +724,9 @@ pub struct Executable {
     file_name: String,
     /// Where the built executable lives (after universal binary merging).
     path: PathBuf,
+    /// The source file named by this Cargo target.  For Go programs this is
+    /// a `.go` file in the main package rather than a Rust source file.
+    source_path: Option<PathBuf>,
     /// Per-target inputs that `lipo` combines into `path` when several
     /// target triples were requested; empty otherwise.
     universal_input_paths: Vec<PathBuf>,
@@ -754,6 +757,11 @@ impl Executable {
     /// Where the built executable lives.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The source file named by this executable's Cargo target.
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source_path.as_deref()
     }
 
     /// The per-target binaries that must be combined with `lipo` into
@@ -1041,10 +1049,16 @@ impl Settings {
                     per_bin.and_then(|settings| settings.icon.clone()),
                 )
             };
+            let source_path = package
+                .targets
+                .iter()
+                .find(|target| target.name == name)
+                .map(|target| target.src_path.as_std_path().to_path_buf());
             executables.push(Executable {
                 name,
                 file_name,
                 path,
+                source_path,
                 universal_input_paths,
                 gui,
                 display_name,
@@ -1217,9 +1231,21 @@ impl Settings {
     }
 
     /// Whether the executable was supplied with `--binary-path` rather than
-    /// being produced by cargo-bundle's own `cargo build` invocation.
+    /// being produced by cargo-bundle's compiler invocation.
     pub fn uses_prebuilt_binary(&self) -> bool {
         self.prebuilt_binary
+    }
+
+    /// Whether any selected executable is a Go target.  Go bundles must be
+    /// entirely Go; the build driver rejects mixed Rust/Go selections.
+    pub fn uses_go_compiler(&self) -> bool {
+        self.executables.iter().any(|executable| {
+            executable.source_path.as_ref().is_some_and(|source_path| {
+                source_path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("go"))
+            })
+        })
     }
 
     /// If a specific package type was specified by the command-line, returns

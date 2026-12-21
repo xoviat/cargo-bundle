@@ -57,13 +57,17 @@ fn validate_bundle_inputs(settings: &Settings, package_types: &[PackageType]) ->
     // Configuration errors are reported before missing-file errors, so that
     // an impossible request is never masked by a build problem.
     validate_gui_support(settings, package_types)?;
+    let build_command = if settings.uses_go_compiler() {
+        "go build"
+    } else {
+        "cargo build"
+    };
     for executable in settings.executables() {
         if !executable.path().is_file() {
             anyhow::bail!(
-                "Executable `{}` not found at {:?}; build it with `cargo build --bin {}`",
+                "Executable `{}` not found at {:?}; build it with `{build_command}`",
                 executable.name(),
                 executable.path(),
-                executable.name(),
             );
         }
     }
