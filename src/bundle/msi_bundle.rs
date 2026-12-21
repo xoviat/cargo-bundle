@@ -45,6 +45,8 @@ struct ResourceInfo {
     file_key: String,
     // The size of this resource file, in bytes.
     size: u64,
+    // The version to write to the `File` table, if this is a program binary.
+    version: Option<String>,
     // The database key for the Component that this resource is part of.
     component_key: String,
 }
@@ -440,6 +442,7 @@ fn create_upgrade_table(package: &mut Package, settings: &Settings) -> crate::Re
 // Returns a list of `ResourceInfo` structs for every executable in the
 // bundle and all the resource files that should be included in the package.
 fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>> {
+    let bundle_version = settings.version_string().to_string();
     let mut resources = Vec::<ResourceInfo>::new();
     for executable in settings.executables() {
         resources.push(ResourceInfo {
@@ -448,6 +451,7 @@ fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>
             filename: executable.file_name().to_string(),
             file_key: String::new(),
             size: executable.path().metadata()?.len(),
+            version: bundled_file_version(executable.path(), &bundle_version)?,
             component_key: String::new(),
         });
     }
@@ -456,6 +460,7 @@ fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>
         let source_path = source_path?;
         let metadata = source_path.metadata()?;
         let size = metadata.len();
+        let version = bundled_file_version(&source_path, &bundle_version)?;
         // Runtime libraries (DLLs) must land next to the executables:
         // Windows resolves implicit DLL dependencies from the
         // application directory, not from Resources/.
@@ -474,12 +479,70 @@ fn collect_resource_info(settings: &Settings) -> crate::Result<Vec<ResourceInfo>
             filename,
             file_key: String::new(),
             size,
+            version,
             component_key: String::new(),
         };
         resources.push(info);
     }
     assign_file_keys(&mut resources);
     Ok(resources)
+}
+
+// Windows Installer compares key-file versions before RemoveExistingProducts
+// uninstalls the old package.  Use a PE file's real FileVersion when it has
+// one.  Rust executables often have no version resource, so fall back to the
+// bundle version for program binaries; otherwise every Cargo version would
+// produce another unversioned file and an early major upgrade could remove
+// the old files without installing their replacements.
+fn bundled_file_version(source_path: &Path, bundle_version: &str) -> crate::Result<Option<String>> {
+    if let Some(version) = pe_file_version(source_path)? {
+        return Ok(Some(version));
+    }
+    let is_program_binary = source_path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("dll")
+    });
+    Ok(is_program_binary.then(|| msi_file_version(bundle_version)))
+}
+
+// Extract VS_FIXEDFILEINFO's numeric FileVersion, on any host.  Non-PE
+// resources and PE files without version resources remain unversioned.
+fn pe_file_version(source_path: &Path) -> crate::Result<Option<String>> {
+    let bytes = fs::read(source_path)
+        .with_context(|| format!("Failed to read {:?} for version information", source_path))?;
+    let Ok(pe) = goblin::pe::PE::parse(&bytes) else {
+        return Ok(None);
+    };
+    let fixed_info = pe
+        .resource_data
+        .and_then(|resources| resources.version_info)
+        .and_then(|version_info| version_info.fixed_info);
+    let Some(fixed_info) = fixed_info.filter(|info| info.is_valid()) else {
+        return Ok(None);
+    };
+    Ok(Some(format_windows_version(
+        fixed_info.file_version_ms,
+        fixed_info.file_version_ls,
+    )))
+}
+
+fn format_windows_version(ms: u32, ls: u32) -> String {
+    format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+}
+
+// MSI file versions consist of four numeric, 16-bit components.  Ignore
+// semver pre-release/build metadata, as the Windows version resource does.
+fn msi_file_version(version: &str) -> String {
+    let mut components = version
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(version)
+        .split('.')
+        .map(|component| component.parse::<u16>().unwrap_or(0));
+    let major = components.next().unwrap_or(0) as u32;
+    let minor = components.next().unwrap_or(0) as u32;
+    let patch = components.next().unwrap_or(0) as u32;
+    let revision = components.next().unwrap_or(0) as u32;
+    format_windows_version((major << 16) | minor, (patch << 16) | revision)
 }
 
 // Gives every resource a unique, identifier-safe `File` table key.
@@ -1095,7 +1158,10 @@ fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::
                 msi::Value::Str(resource.component_key.clone()),
                 msi::Value::Str(resource.filename.clone()),
                 msi::Value::Int(resource.size as i32),
-                msi::Value::Null,
+                resource
+                    .version
+                    .as_ref()
+                    .map_or(msi::Value::Null, |version| msi::Value::Str(version.clone())),
                 msi::Value::Null,
                 msi::Value::from(FILE_ATTR_VITAL),
                 msi::Value::Int(sequence),
@@ -1666,14 +1732,14 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
         ("WelcomeDialog", "WelcomeCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "WelcomeBack", ""),
         //("WelcomeDialog", "WelcomeBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "WelcomeBack", ""),
         ("WelcomeDialog", "WelcomeBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "WelcomeInstall", ""),
-        ("WelcomeDialog", "WelcomeBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
+        ("WelcomeDialog", "WelcomeBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
         ("WelcomeDialog", "WelcomeInstall", "PushButton", 236, 243, 56, 17, 3, "", "Install", "WelcomeCancel", ""),
         ("RemoveDialog", "RemoveDescription", "Text", 135, 70, 220, 50, 196611, "", "This will remove [ProductName] from your computer. Click Remove to continue or Cancel to exit the uninstaller.", "", ""),
         ("RemoveDialog", "RemoveTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}Uninstall [ProductName]", "", ""),
         ("RemoveDialog", "RemoveCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "RemoveBack", ""),
         //("RemoveDialog", "RemoveBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "RemoveBack", ""),
         ("RemoveDialog", "RemoveBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "RemoveRemove", ""),
-        ("RemoveDialog", "RemoveBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
+        ("RemoveDialog", "RemoveBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
         ("RemoveDialog", "RemoveRemove", "PushButton", 236, 243, 56, 17, 3, "", "Remove", "RemoveCancel", ""),
         //("CancelDialog", "CancelIcon", "Icon", 15, 15, 24, 24, 5242881, "", "[InfoIcon]", "", "Information icon|"),
         ("CancelDialog", "CancelNo", "PushButton", 132, 57, 56, 17, 3, "", "Continue", "CancelYes", ""),
@@ -1685,9 +1751,9 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
         ("ProgressDialog", "ProgressText", "Text", 35, 65, 300, 25, 3, "", "Please wait while [ProductName] is [Text_done]. This may take several minutes.", "", ""),
         ("ProgressDialog", "ProgressActionText", "Text", 70, 105, 265, 15, 3, "", "", "", ""),
         ("ProgressDialog", "ProgressBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "ProgressNext", ""),
-        ("ProgressDialog", "ProgressBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
+        ("ProgressDialog", "ProgressBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
         ("ProgressDialog", "ProgressNext", "PushButton", 236, 243, 56, 17, 1, "", "Next", "ProgressCancel", ""),
-        ("ProgressDialog", "ProgressBannerLine", "Line", 0, 44, 374, 0, 1, "", "", "", ""),
+        ("ProgressDialog", "ProgressBannerLine", "Line", 0, 44, 370, 0, 1, "", "", "", ""),
         ("ProgressDialog", "ProgressProgressBar", "ProgressBar", 35, 125, 300, 10, 65537, "", "Progress done", "", ""),
         ("ProgressDialog", "ProgressStatusLabel", "Text", 35, 105, 35, 10, 3, "", "Status:", "", ""),
         ("ExitDialog", "ExitDescription", "Text", 135, 70, 220, 20, 196611, "", "Click the Finish button to exit the [Text_agent].", "", ""),
@@ -1695,13 +1761,13 @@ fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> cra
         ("ExitDialog", "ExitCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "ExitBack", ""),
         //("ExitDialog", "ExitBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "ExitBack", ""),
         ("ExitDialog", "ExitBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "ExitFinish", ""),
-        ("ExitDialog", "ExitBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
+        ("ExitDialog", "ExitBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
         ("ExitDialog", "ExitFinish", "PushButton", 236, 243, 56, 17, 3, "", "Finish", "ExitCancel", ""),
         ("FatalErrorDialog", "FatalTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}[ProductName] [Text_agent] ended prematurely", "", ""),
         ("FatalErrorDialog", "FatalCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "FatalBack", ""),
         //("FatalErrorDialog", "FatalBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "FatalBack", ""),
         ("FatalErrorDialog", "FatalBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "FatalFinish", ""),
-        ("FatalErrorDialog", "FatalBottomLine", "Line", 0, 234, 374, 0, 1, "", "", "", ""),
+        ("FatalErrorDialog", "FatalBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
         ("FatalErrorDialog", "FatalFinish", "PushButton", 236, 243, 56, 17, 3, "", "Finish", "FatalCancel", ""),
         ("FatalErrorDialog", "FatalDescription1", "Text", 135, 70, 220, 40, 196611, "", "[ProductName] [Text_action] ended because of an error. The program has not been installed. This installer can be run again at a later time.", "", ""),
         ("FatalErrorDialog", "FatalDescription2", "Text", 135, 115, 220, 20, 196611, "", "Click the Finish button to exit the [Text_agent].", "", ""),
@@ -1770,7 +1836,7 @@ fn create_control_event_table(
     )?;
     let mut rows = Vec::new();
     #[rustfmt::skip]
-    let actions: [(&str, &str, &str, &str, &str, i32); 20] = [
+    let actions: [(&str, &str, &str, &str, &str, i32); 21] = [
         ("WelcomeDialog", "WelcomeCancel", "SpawnDialog", "CancelDialog", "1", 0),
         ("WelcomeDialog", "WelcomeInstall", "[Mode]", "Install", "1", 1),
         ("WelcomeDialog", "WelcomeInstall", "[Text_action]", "installation", "1", 2),
@@ -1780,17 +1846,18 @@ fn create_control_event_table(
         ("WelcomeDialog", "WelcomeInstall", "EndDialog", "Return", "1", 6),
         ("RemoveDialog", "RemoveCancel", "[Text_action]", "removal", "1", 7),
         ("RemoveDialog", "RemoveCancel", "SpawnDialog", "CancelDialog", "1", 8),
-        ("RemoveDialog", "RemoveRemove", "[Mode]", "Remove", "1", 9),
-        ("RemoveDialog", "RemoveRemove", "[Text_action]", "removal", "1", 10),
-        ("RemoveDialog", "RemoveRemove", "[Text_agent]", "uninstaller", "1", 11),
-        ("RemoveDialog", "RemoveRemove", "[Text_Doing]", "Removing", "1", 12),
-        ("RemoveDialog", "RemoveRemove", "[Text_done]", "uninstalled", "1", 13),
-        ("RemoveDialog", "RemoveRemove", "EndDialog", "Return", "1", 14),
-        ("CancelDialog", "CancelNo", "EndDialog", "Return", "1", 15),
-        ("CancelDialog", "CancelYes", "EndDialog", "Exit", "1", 16),
-        ("ProgressDialog", "ProgressCancel", "SpawnDialog", "CancelDialog", "1", 17),
-        ("ExitDialog", "ExitFinish", "EndDialog", "Return", "1", 18),
-        ("FatalErrorDialog", "FatalFinish", "EndDialog", "Exit", "1", 19),
+        ("RemoveDialog", "RemoveRemove", "[REMOVE]", "ALL", "1", 9),
+        ("RemoveDialog", "RemoveRemove", "[Mode]", "Remove", "1", 10),
+        ("RemoveDialog", "RemoveRemove", "[Text_action]", "removal", "1", 11),
+        ("RemoveDialog", "RemoveRemove", "[Text_agent]", "uninstaller", "1", 12),
+        ("RemoveDialog", "RemoveRemove", "[Text_Doing]", "Removing", "1", 13),
+        ("RemoveDialog", "RemoveRemove", "[Text_done]", "uninstalled", "1", 14),
+        ("RemoveDialog", "RemoveRemove", "EndDialog", "Return", "1", 15),
+        ("CancelDialog", "CancelNo", "EndDialog", "Return", "1", 16),
+        ("CancelDialog", "CancelYes", "EndDialog", "Exit", "1", 17),
+        ("ProgressDialog", "ProgressCancel", "SpawnDialog", "CancelDialog", "1", 18),
+        ("ExitDialog", "ExitFinish", "EndDialog", "Return", "1", 19),
+        ("FatalErrorDialog", "FatalFinish", "EndDialog", "Exit", "1", 20),
     ];
     for action in actions {
         rows.push(vec![
@@ -2139,6 +2206,90 @@ mod tests {
             assert!(
                 actions.iter().any(|entry| entry == action),
                 "{action} missing from the InstallExecuteSequence table"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_button_requests_complete_removal() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+        let events: Vec<_> = package
+            .select_rows(msi::Select::table("ControlEvent"))
+            .unwrap()
+            .filter(|row| cell(row, 0) == "RemoveDialog" && cell(row, 1) == "RemoveRemove")
+            .collect();
+
+        let remove = events
+            .iter()
+            .find(|row| cell(row, 2) == "[REMOVE]")
+            .expect("Remove must set the REMOVE property");
+        assert_eq!(cell(remove, 3), "ALL");
+        let end = events
+            .iter()
+            .find(|row| cell(row, 2) == "EndDialog")
+            .expect("Remove must close its dialog");
+        assert!(
+            int_cell(remove, 5) < int_cell(end, 5),
+            "REMOVE=ALL must be set before ExecuteAction runs"
+        );
+    }
+
+    #[test]
+    fn dialog_controls_fit_within_dialog_bounds() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+        let dialogs: std::collections::HashMap<_, _> = package
+            .select_rows(msi::Select::table("Dialog"))
+            .unwrap()
+            .map(|row| (cell(&row, 0), (int_cell(&row, 3), int_cell(&row, 4))))
+            .collect();
+
+        for row in package.select_rows(msi::Select::table("Control")).unwrap() {
+            let dialog = cell(&row, 0);
+            let control = cell(&row, 1);
+            let (dialog_width, dialog_height) = dialogs[&dialog];
+            assert!(
+                int_cell(&row, 3) + int_cell(&row, 5) <= dialog_width,
+                "{dialog}.{control} extends past the right edge"
+            );
+            assert!(
+                int_cell(&row, 4) + int_cell(&row, 6) <= dialog_height,
+                "{dialog}.{control} extends past the bottom edge"
+            );
+        }
+    }
+
+    #[test]
+    fn file_versions_have_four_numeric_components() {
+        assert_eq!(msi_file_version("1.2.3"), "1.2.3.0");
+        assert_eq!(msi_file_version("1.2.3.4-beta.1+build.5"), "1.2.3.4");
+        assert_eq!(format_windows_version(0x0001_0002, 0x0003_0004), "1.2.3.4");
+
+        let directory = tempfile::tempdir().unwrap();
+        let data_file = directory.path().join("settings.json");
+        std::fs::write(&data_file, b"{}").unwrap();
+        assert_eq!(bundled_file_version(&data_file, "1.2.3").unwrap(), None);
+    }
+
+    #[test]
+    fn unversioned_executables_use_the_bundle_version() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+        let expected = msi_file_version(&settings.version_string().to_string());
+
+        for row in package.select_rows(msi::Select::table("File")).unwrap() {
+            assert_eq!(
+                cell(&row, 4),
+                expected,
+                "{} must outrank the previous bundle during a major upgrade",
+                cell(&row, 2)
             );
         }
     }
