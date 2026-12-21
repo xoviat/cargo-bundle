@@ -83,6 +83,17 @@ walkdir = "3.1.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 appimage = { package = "appimage-rs", version = "0.1.0" }
 apple-codesign = { version = "0.29.0", default-features = false }
+# TODO(switch): replace `osslsigncode` (GPL-3.0-or-later + vendored OpenSSL) with Devolutions'
+# MIT-licensed `psign-core` + `psign-signing` once a crates.io release actually compiles: 0.11.0
+# splits `picky-asn1-x509` 0.15/0.16 and fails to build, git master is consistent. Costs ~59 new
+# crates, no C build (~43 s cold check):
+#   psign-core    = "0.x"
+#   psign-signing = { version = "0.x", default-features = false }  # default-features = FALSE is required:
+# # its default `timestamp-http` pulls reqwest's `rustls` -> aws-lc-sys, kept out of this tree below.
+# With that off, `portable_sign()` must run with `timestamp_server: None` and we implement RFC 3161
+# ourselves on psign-core's public API (`build_timestamp_request_bytes` -> POST with our own
+# native-tls `reqwest` -> `signed_data_add_rfc3161_timestamp_token` -> re-embed for .exe/.msi).
+# Then the `windows-signing` feature gate and the GPL wording in Readme.md can be dropped.
 osslsigncode = { version = "0.1.3", optional = true }
 # `default-features = false` keeps `sigstore-crypto`'s `aws-lc-rs` backend (and
 # with it the C library `aws-lc-sys`) out of the tree: TLS goes through
