@@ -1,0 +1,25 @@
+[package]
+name = "mixed-app"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture with Rust and Go executables in one bundle"
+authors = ["cargo-bundle tests"]
+
+[workspace]
+
+[[bin]]
+name = "mixed-rust"
+path = "src/main.rs"
+
+[[bin]]
+name = "mixed-go"
+path = "cmd/helper/main.go"
+
+[package.metadata.bundle]
+name = "Mixed App"
+identifier = "com.example.mixed-app"
+short_description = "A mixed Rust and Go application"
+bins = ["mixed-rust", "mixed-go"]
+
+[package.metadata.bundle.bin.mixed-go]
+short_description = "The Go helper in a mixed-language bundle"

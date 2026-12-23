@@ -7,7 +7,7 @@ use dmg_layout::{
 use ds_parser::{FieldKey, IconLocation, PropertyList, Record, write};
 use plist::{Dictionary, Value};
 use resvg::tiny_skia::Pixmap;
-use resvg::usvg::{Options, Transform, Tree};
+use resvg::usvg::{Options, Resolvers, Transform, Tree};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
@@ -83,7 +83,7 @@ pub fn decorate_volume(
 
     let svg_data = fs::read(background_path)
         .with_context(|| format!("Failed to read DMG background {background_path:?}"))?;
-    let tree = Tree::from_data(&svg_data, &Options::default())
+    let tree = Tree::from_data(&svg_data, &Options::default(), &Resolvers::default())
         .with_context(|| format!("Failed to parse DMG background SVG {background_path:?}"))?;
 
     let app_position = center_of_element(&tree, "app")?;
@@ -148,7 +148,9 @@ fn center_of_element(tree: &Tree, id: &str) -> crate::Result<(u32, u32)> {
     let node = tree.node_by_id(id).with_context(|| {
         format!("DMG background SVG does not contain an element with id \"{id}\"")
     })?;
-    let bounds = node.abs_stroke_bounding_box();
+    let bounds = node
+        .abs_stroke_bounding_box()
+        .with_context(|| format!("DMG background element with id \"{id}\" has no stroke bounds"))?;
     Ok((
         (bounds.x() + bounds.width() / 2.0) as u32,
         (bounds.y() + bounds.height() / 2.0) as u32,

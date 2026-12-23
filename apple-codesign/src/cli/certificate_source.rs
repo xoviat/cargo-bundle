@@ -250,7 +250,7 @@ impl KeySource for MacosKeychainSigningKey {
         for domain in domains {
             for cert in keychain_find_code_signing_certificates(domain, None)? {
                 let matches = if let Some(wanted_fingerprint) = &self.sha256_fingerprint {
-                    let got_fingerprint = hex::encode(cert.sha256_fingerprint()?.as_ref());
+                    let got_fingerprint = hex::encode(cert.sha256_fingerprint()?.as_slice());
 
                     wanted_fingerprint.to_ascii_lowercase() == got_fingerprint.to_ascii_lowercase()
                 } else {

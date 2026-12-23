@@ -10,7 +10,7 @@ Wrap Rust and Go executables in OS-specific app bundles
 `cargo-bundle` is a tool used to generate installers or app bundles for GUI
 executables built with `cargo` or `go`.  It can create `.app` bundles for Mac OS X and
 iOS, `.deb` packages and `.AppImage` bundles for Linux, and `.msi` installers
-for Windows (note however that iOS and Windows support is still experimental).
+for Windows (note however that iOS support is still experimental).
 Support for creating `.rpm` packages (for Linux) and `.apk` packages (for
 Android) is still pending.
 
@@ -50,11 +50,24 @@ path = "main.go"
 identifier = "com.example.my-go-app"
 ```
 
-When a selected target has a `.go` source, `cargo bundle` runs `go build`
-instead of `cargo build`. The compiler runs in the source file's parent
-directory, so all `.go` files in that main package are included. Multiple Go
-binaries work through the existing `bins` list and repeated `--bin` flags; a
-single bundle cannot mix Rust and Go executables.
+For each selected target with a `.go` source, `cargo bundle` runs `go build`;
+Rust targets in the same bundle are built with `cargo build`. The Go compiler
+runs in the source file's parent directory, so all `.go` files in that main
+package are included. Multiple Go binaries and mixed Go/Rust bundles work
+through the existing `bins` list and repeated `--bin` flags:
+
+```toml
+[package.metadata.bundle]
+bins = ["rust-app", "go-helper"]
+
+[[bin]]
+name = "rust-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "go-helper"
+path = "cmd/helper/main.go"
+```
 
 The existing output layout is preserved, including `target/debug`,
 `target/release`, target-triple directories, and universal macOS binaries.
@@ -267,6 +280,13 @@ These settings are used only when bundling `deb` packages.
 These settings are used only when bundling `msi` and `wxsmsi` packages and
 belong in `[package.metadata.bundle.msi]`.
 
+The native `msi` backend is self-contained Rust and does not require go-msi,
+WiX, or another installer generator. Its dialog text and install, maintenance,
+license, upgrade, and action flow match the go-msi/WiX UI. Both backends name
+the MSI `<package.name>.msi` and use `package.name` as `ProductName`; a
+per-binary `name` controls that executable's shortcut label, not the MSI
+filename.
+
 ```toml
 [package.metadata.bundle.msi]
 # Per-machine install with a UAC prompt (the default); `false` installs per
@@ -278,14 +298,14 @@ upgrade_code = "7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E"
 
 * `elevate`: [OPTIONAL] Whether installation requires elevation (a UAC prompt).
   Defaults to `true`, which writes a per-machine install (`ALLUSERS=1`) that
-  Windows Installer runs elevated.  `false` writes a per-user install that runs
-  without prompting — only sensible for bundles that need neither machine-wide
-  paths nor services, since services cannot be installed per user.
+  Windows Installer runs elevated.  `false` writes a per-user install under
+  the user's Local App Data directory without prompting — only sensible for
+  bundles that need no services, since services cannot be installed per user.
 * `upgrade_code`: [OPTIONAL] The package's `UpgradeCode` GUID: the identity of
   the product line that survives every version, which Windows Installer matches
   on when it looks for an installed version to upgrade.  Any UUID spelling is
   accepted (`with or without braces, hyphens or urn:uuid:`).  When unset, the
-  GUID is derived from the bundle name and authors, so it stays stable across
+  GUID is derived from the package name and authors, so it stays stable across
   releases as long as those do not change; set it explicitly to pin an
   UpgradeCode that was fixed elsewhere.  Once set it must never change, or new
   versions install side by side instead of upgrading.

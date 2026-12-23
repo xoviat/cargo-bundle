@@ -159,7 +159,10 @@ pub fn print_finished(output_paths: &Vec<PathBuf>) -> crate::Result<()> {
     let msg = format!("{} {} at:", output_paths.len(), pluralised);
     print_progress("Finished", &msg)?;
     for path in output_paths {
-        println!("        {}", path.display());
+        // Rebuild from parsed components so paths assembled with `/` on one
+        // platform and `PathBuf::join` on another never print mixed slashes.
+        let native_path = path.components().collect::<PathBuf>();
+        println!("        {}", native_path.display());
     }
     Ok(())
 }
@@ -348,6 +351,16 @@ mod tests {
             resource_relpath(&PathBuf::from("/home/ferris/crab.png")),
             PathBuf::from("_root_/home/ferris/crab.png")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finished_paths_use_native_separators() {
+        let mixed = PathBuf::from(r"target/debug\bundle/msi/example.msi");
+        let native = mixed.components().collect::<PathBuf>();
+        let displayed = native.display().to_string();
+        assert!(!displayed.contains('/'), "{displayed}");
+        assert!(displayed.ends_with(r"bundle\msi\example.msi"));
     }
 
     #[test]

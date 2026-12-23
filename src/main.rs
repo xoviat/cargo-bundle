@@ -99,10 +99,11 @@ fn build_project_if_unbuilt(settings: &Settings) -> crate::Result<()> {
         triples.push(None);
     }
     for triple in triples {
+        if settings.uses_rust_compiler() {
+            build_target(settings, triple)?;
+        }
         if settings.uses_go_compiler() {
             build_go_target(settings, triple)?;
-        } else {
-            build_target(settings, triple)?;
         }
     }
     combine_universal_binary(settings)?;
@@ -124,16 +125,32 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
         // Build every executable the bundle will ship, so packaging can never
         // fail on a binary cargo did not produce.
         BuildArtifact::Main => {
-            for executable in settings.executables() {
+            for executable in settings
+                .executables()
+                .iter()
+                .filter(|executable| !executable.is_go_target())
+            {
                 cargo.arg(format!("--bin={}", executable.name()));
             }
         }
         BuildArtifact::Bin(name) => {
-            cargo.arg(format!("--bin={name}"));
+            if settings
+                .executables()
+                .first()
+                .is_some_and(|executable| !executable.is_go_target())
+            {
+                cargo.arg(format!("--bin={name}"));
+            }
             add_bin_args_for_shipped_executables(&mut cargo, settings);
         }
         BuildArtifact::Example(name) => {
-            cargo.arg(format!("--example={name}"));
+            if settings
+                .executables()
+                .first()
+                .is_some_and(|executable| !executable.is_go_target())
+            {
+                cargo.arg(format!("--example={name}"));
+            }
             add_bin_args_for_shipped_executables(&mut cargo, settings);
         }
     }
@@ -163,9 +180,10 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
     Ok(())
 }
 
-/// Runs `go build` once for every executable in a Go bundle.  Each Cargo
+/// Runs `go build` once for every selected Go executable. Each Cargo
 /// `[[bin]]` target points at a `.go` file; building its parent package
-/// includes the other source files in that package as well.
+/// includes the other source files in that package as well. Rust executables
+/// in the same bundle are built separately by `build_target`.
 fn build_go_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> {
     if settings.features().is_some() || settings.all_features() || settings.no_default_features() {
         anyhow::bail!(
@@ -174,22 +192,17 @@ fn build_go_target(settings: &Settings, triple: Option<&str>) -> crate::Result<(
         );
     }
 
-    for executable in settings.executables() {
+    for executable in settings
+        .executables()
+        .iter()
+        .filter(|executable| executable.is_go_target())
+    {
         let source_path = executable.source_path().ok_or_else(|| {
             anyhow::anyhow!(
                 "No Cargo target source was found for Go executable `{}`",
                 executable.name()
             )
         })?;
-        if !source_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("go"))
-        {
-            anyhow::bail!(
-                "Cannot mix Rust and Go executables in one bundle: `{}` does not name a .go source",
-                executable.name()
-            );
-        }
         let source_dir = source_path.parent().ok_or_else(|| {
             anyhow::anyhow!("Go source path {source_path:?} has no parent directory")
         })?;
@@ -273,7 +286,12 @@ fn go_target_environment(triple: &str) -> crate::Result<(&'static str, &'static 
 /// `[[bin]]` target, so no arguments are needed for the main executable
 /// selection in that case.
 fn add_bin_args_for_shipped_executables(cargo: &mut process::Command, settings: &Settings) {
-    for executable in settings.executables().iter().skip(1) {
+    for executable in settings
+        .executables()
+        .iter()
+        .skip(1)
+        .filter(|executable| !executable.is_go_target())
+    {
         cargo.arg(format!("--bin={}", executable.name()));
     }
 }

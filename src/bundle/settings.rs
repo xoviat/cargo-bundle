@@ -712,6 +712,9 @@ pub struct Settings {
     /// The executables shipped in this bundle, main executable first.
     executables: Vec<Executable>,
     bundle_settings: BundleSettings,
+    /// Cargo metadata may create this probe file even for a Go-only bundle.
+    rustc_info_path: PathBuf,
+    rustc_info_preexisting: bool,
 }
 
 /// An executable shipped in a bundle.
@@ -762,6 +765,17 @@ impl Executable {
     /// The source file named by this executable's Cargo target.
     pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
+    }
+
+    /// Whether this executable is built from a Go main package rather than a
+    /// Rust target. Compiler selection is deliberately per executable so a
+    /// single bundle can contain both languages.
+    pub fn is_go_target(&self) -> bool {
+        self.source_path.as_ref().is_some_and(|source_path| {
+            source_path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("go"))
+        })
     }
 
     /// The per-target binaries that must be combined with `lipo` into
@@ -837,6 +851,18 @@ impl Settings {
             .map(|triple| Ok((triple.to_string(), TargetInfo::from_str(triple)?)))
             .collect::<crate::Result<Vec<_>>>()?;
         let features = cli.features.as_ref().map(|features| features.into());
+        let target_root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .map(|path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    current_dir.join(path)
+                }
+            })
+            .unwrap_or_else(|| current_dir.join("target"));
+        let rustc_info_path = target_root.join(".rustc_info.json");
+        let rustc_info_preexisting = rustc_info_path.is_file();
         let cargo_settings = load_metadata(&current_dir)?;
         let package = Settings::find_bundle_package(cli.package.as_deref(), &cargo_settings)?;
         let bundle_settings = Settings::bundle_settings_of_package(package)?;
@@ -1083,6 +1109,8 @@ impl Settings {
             binary_name,
             executables,
             bundle_settings,
+            rustc_info_path,
+            rustc_info_preexisting,
         };
         Ok(settings)
     }
@@ -1236,16 +1264,16 @@ impl Settings {
         self.prebuilt_binary
     }
 
-    /// Whether any selected executable is a Go target.  Go bundles must be
-    /// entirely Go; the build driver rejects mixed Rust/Go selections.
+    /// Whether any selected executable needs the Go compiler.
     pub fn uses_go_compiler(&self) -> bool {
-        self.executables.iter().any(|executable| {
-            executable.source_path.as_ref().is_some_and(|source_path| {
-                source_path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("go"))
-            })
-        })
+        self.executables.iter().any(Executable::is_go_target)
+    }
+
+    /// Whether any selected executable needs Cargo and the Rust compiler.
+    pub fn uses_rust_compiler(&self) -> bool {
+        self.executables
+            .iter()
+            .any(|executable| !executable.is_go_target())
     }
 
     /// If a specific package type was specified by the command-line, returns
@@ -1348,6 +1376,12 @@ impl Settings {
 
     pub fn no_default_features(&self) -> bool {
         self.no_default_features
+    }
+
+    /// The Cargo package name. Windows Installer artifacts use this stable
+    /// package identity rather than a per-executable display name.
+    pub fn package_name(&self) -> &str {
+        self.package.name.as_str()
     }
 
     pub fn bundle_name(&self) -> &str {
@@ -1672,6 +1706,17 @@ impl Settings {
     /// Keyless Sigstore configuration for Linux release artifacts.
     pub fn linux_signing(&self) -> Option<&LinuxSigningSettings> {
         self.bundle_settings.linux_signing.as_ref()
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        // `cargo metadata` runs a Rust compiler probe even when every target
+        // is Go. Remove only the probe file we can prove was absent before
+        // metadata loading, and never touch a mixed Rust/Go project's file.
+        if self.uses_go_compiler() && !self.uses_rust_compiler() && !self.rustc_info_preexisting {
+            let _ = std::fs::remove_file(&self.rustc_info_path);
+        }
     }
 }
 

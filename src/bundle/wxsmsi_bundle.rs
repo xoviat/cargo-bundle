@@ -11,8 +11,6 @@ const UUID_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
 ]);
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
-    crate::bundle::common::print_warning("MSI bundle support by wix is still experimental.")?;
-
     let base_dir = settings
         .project_out_directory()
         .join("bundle")
@@ -50,7 +48,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         ));
     }
 
-    let output_name = sanitize_identifier(settings.bundle_name(), '-', true);
+    let output_name = settings.package_name();
     let msi_path = base_dir
         .join("bin")
         .join(configuration)
@@ -60,7 +58,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
 }
 
 fn generate_wixproj_file(settings: &Settings) -> String {
-    let output_name = sanitize_identifier(settings.bundle_name(), '-', true);
+    let output_name = settings.package_name().to_string();
 
     let wix_project = WixProject {
         sdk: "WixToolset.Sdk/6.0.2".to_string(),
@@ -83,7 +81,7 @@ fn generate_wixproj_file(settings: &Settings) -> String {
 }
 
 fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> {
-    let product_name = settings.bundle_name();
+    let product_name = settings.package_name();
     let version = sanitize_version_for_wix(&settings.version_string().to_string());
     let manufacturer = settings
         .authors_comma_separated()
@@ -100,9 +98,6 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         .to_string()
         .to_uppercase();
 
-    // Generate dynamic executable ID from binary name
-    let exe_id = sanitize_identifier(settings.binary_name(), '_', false);
-
     // Generate license RTF file
     let license_rtf_path = settings.project_out_directory().join("License.rtf");
     generate_license_rtf(&license_rtf_path, settings)?;
@@ -111,7 +106,6 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
     let mut installfolder_components = Vec::new();
     let mut component_refs = Vec::new();
     let mut start_menu_components = Vec::new();
-    let mut desktop_components = Vec::new();
     let main_icon_id = "main_ico_id";
 
     // A component per executable, plus Start Menu and Desktop shortcuts for
@@ -148,7 +142,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
             .filter(|description| !description.is_empty())
             .map(str::to_string);
         let target = format!("[#{file_id}]");
-        let registry_key = format!("Software\\{}\\{product_name}", manufacturer.to_lowercase());
+        let registry_key = format!("Software\\{manufacturer}\\{product_name}");
         let registry_value = |name: &str| RegistryValue {
             root: "HKCU".to_string(),
             key: registry_key.clone(),
@@ -167,29 +161,12 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                 description: description.clone(),
                 target: target.clone(),
                 icon: main_icon_id.to_string(),
-                working_directory: "INSTALLFOLDER".to_string(),
+                working_directory: "INSTALLDIR".to_string(),
             }),
             ..Component::default()
         });
         component_refs.push(ComponentRef {
             id: format!("{file_id}_StartMenuComponent"),
-        });
-        desktop_components.push(Component {
-            id: Some(format!("{file_id}_DesktopComponent")),
-            guid: Some("*".to_string()),
-            registry_value: Some(registry_value("desktop_installed")),
-            shortcut: Some(Shortcut {
-                id: format!("{file_id}_DesktopShortcut"),
-                name: display_name,
-                description,
-                target,
-                icon: main_icon_id.to_string(),
-                working_directory: "INSTALLFOLDER".to_string(),
-            }),
-            ..Component::default()
-        });
-        component_refs.push(ComponentRef {
-            id: format!("{file_id}_DesktopComponent"),
         });
     }
 
@@ -262,9 +239,6 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
 
     // Attach the configured services to the component of the executable
     // that hosts them, since a service's key path must be its executable.
-    let has_services = settings
-        .services()
-        .is_some_and(|services| !services.is_empty());
     if let Some(services) = settings.services() {
         for (key, service) in services {
             let executable_name = settings.service_executable(service)?;
@@ -300,7 +274,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
             .authors_comma_separated()
             .unwrap_or_default()
             .to_lowercase(),
-        settings.bundle_name()
+        settings.package_name()
     );
     let package_id = sanitize_identifier(&package_id, '_', false);
 
@@ -312,7 +286,13 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         format!("{manufacturer}{product_name}ProgramMenuFolder").as_bytes(),
     );
 
-    // DesktopFolder shortcuts are generated per GUI executable.
+    let program_files_folder = if !settings.msi_elevate() {
+        "LocalAppDataFolder"
+    } else if matches!(settings.binary_arch(), "x86_64" | "aarch64") {
+        "ProgramFiles64Folder"
+    } else {
+        "ProgramFilesFolder"
+    };
 
     // Build the complete WiX document structure
     let wix_doc = WixDocument {
@@ -323,6 +303,12 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
             id: package_id,
             name: product_name.to_string(),
             manufacturer: manufacturer.clone(),
+            comments: "Windows Installer Package".to_string(),
+            scope: if settings.msi_elevate() {
+                "perMachine".to_string()
+            } else {
+                "perUser".to_string()
+            },
             version: version.to_string(),
             upgrade_code,
             major_upgrade: MajorUpgrade {
@@ -334,7 +320,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                 embed_cab: "yes".to_string(),
             },
             feature: Feature {
-                id: "ProductFeature".to_string(),
+                id: "DefaultFeature".to_string(),
                 title: product_name.to_string(),
                 level: "1".to_string(),
                 component_group_ref: ComponentGroupRef {
@@ -347,39 +333,10 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
             wix_ui: WixUI {
                 id: "WixUI_InstallDir".to_string(),
             },
-            properties: vec![
-                Property {
-                    id: "WIXUI_INSTALLDIR".to_string(),
-                    value: "INSTALLFOLDER".to_string(),
-                },
-                Property {
-                    id: "WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT".to_string(),
-                    value: format!("Launch {product_name}"),
-                },
-                Property {
-                    id: "WIXUI_EXITDIALOGOPTIONALCHECKBOX".to_string(),
-                    // A service is started by the installer, not by launching
-                    // the executable, so the exit dialog offers no launch.
-                    value: if has_services { "0" } else { "1" }.to_string(),
-                },
-            ],
-            custom_action: CustomAction {
-                id: "LaunchApplication".to_string(),
-                directory: "INSTALLFOLDER".to_string(),
-                exe_command: format!("[#{}]", exe_id),
-                execute: "immediate".to_string(),
-                return_value: "asyncNoWait".to_string(),
-            },
-            ui: UI {
-                id: "UI".to_string(),
-                publish: Publish {
-                    dialog: "ExitDialog".to_string(),
-                    control: "Finish".to_string(),
-                    event: "DoAction".to_string(),
-                    value: "LaunchApplication".to_string(),
-                    condition: "WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed".to_string(),
-                },
-            },
+            properties: vec![Property {
+                id: "WIXUI_INSTALLDIR".to_string(),
+                value: "INSTALLDIR".to_string(),
+            }],
             wix_variable: WixVariable {
                 id: "WixUILicenseRtf".to_string(),
                 value: license_rtf_path.to_str().unwrap_or("").to_string(),
@@ -393,9 +350,9 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
             Fragment {
                 standard_directories: Some(vec![
                     StandardDirectory {
-                        id: "ProgramFilesFolder".to_string(),
+                        id: program_files_folder.to_string(),
                         directory: Some(Directory {
-                            id: "INSTALLFOLDER".to_string(),
+                            id: "INSTALLDIR".to_string(),
                             name: product_name.to_string(),
                             directories: root_directories,
                             components: installfolder_components,
@@ -413,10 +370,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                                     guid: Some(program_menu_folder_guid.to_string()),
                                     registry_value: Some(RegistryValue {
                                         root: "HKCU".to_string(),
-                                        key: format!(
-                                            "Software\\{}\\{product_name}",
-                                            manufacturer.to_lowercase(),
-                                        ),
+                                        key: format!("Software\\{}\\{product_name}", manufacturer,),
                                         name: "installed".to_string(),
                                         value_type: "integer".to_string(),
                                         value: "1".to_string(),
@@ -441,11 +395,6 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                             directories: vec![],
                         }),
                         components: vec![],
-                    },
-                    StandardDirectory {
-                        id: "DesktopFolder".to_string(),
-                        directory: None,
-                        components: desktop_components,
                     },
                 ]),
                 component_group: None,
@@ -499,6 +448,10 @@ struct Package {
     name: String,
     #[serde(rename = "@Manufacturer")]
     manufacturer: String,
+    #[serde(rename = "@Comments")]
+    comments: String,
+    #[serde(rename = "@Scope")]
+    scope: String,
     #[serde(rename = "@Version")]
     version: String,
     #[serde(rename = "@UpgradeCode")]
@@ -513,10 +466,6 @@ struct Package {
     wix_ui: WixUI,
     #[serde(rename = "Property")]
     properties: Vec<Property>,
-    #[serde(rename = "CustomAction")]
-    custom_action: CustomAction,
-    #[serde(rename = "UI")]
-    ui: UI,
     #[serde(rename = "WixVariable")]
     wix_variable: WixVariable,
     #[serde(rename = "Icon", skip_serializing_if = "Option::is_none")]
@@ -573,42 +522,6 @@ struct Property {
     id: String,
     #[serde(rename = "@Value")]
     value: String,
-}
-
-#[derive(Serialize)]
-struct CustomAction {
-    #[serde(rename = "@Id")]
-    id: String,
-    #[serde(rename = "@Directory")]
-    directory: String,
-    #[serde(rename = "@ExeCommand")]
-    exe_command: String,
-    #[serde(rename = "@Execute")]
-    execute: String,
-    #[serde(rename = "@Return")]
-    return_value: String,
-}
-
-#[derive(Serialize)]
-struct UI {
-    #[serde(rename = "@Id")]
-    id: String,
-    #[serde(rename = "Publish")]
-    publish: Publish,
-}
-
-#[derive(Serialize)]
-struct Publish {
-    #[serde(rename = "@Dialog")]
-    dialog: String,
-    #[serde(rename = "@Control")]
-    control: String,
-    #[serde(rename = "@Event")]
-    event: String,
-    #[serde(rename = "@Value")]
-    value: String,
-    #[serde(rename = "@Condition")]
-    condition: String,
 }
 
 #[derive(Serialize)]
@@ -862,15 +775,13 @@ fn rtf_safe_content(origin_content: &str) -> String {
     rtf_output
 }
 
-// Converts a version string to WiX-compatible format (a.b.c.d where a, b, c, d are integers).
-// WiX requires: major.minor.build.revision format with all numeric parts.
+// Converts a version string to go-msi's three-component ProductVersion.
 // Pre-release tags like "-beta1" or "+build" are stripped.
 fn sanitize_version_for_wix(version: &str) -> String {
     // Strip pre-release and build metadata (anything after - or +)
     let version = version.split(['-', '+']).next().unwrap_or(version);
 
-    // Split into parts and take first 4
-    let parts: Vec<&str> = version.split('.').take(4).collect();
+    let parts: Vec<&str> = version.split('.').take(3).collect();
 
     // Parse each part as a number, defaulting to 0 if invalid
     let major = parts
@@ -885,12 +796,7 @@ fn sanitize_version_for_wix(version: &str) -> String {
         .get(2)
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
-    let revision = parts
-        .get(3)
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-
-    format!("{}.{}.{}.{}", major, minor, build, revision)
+    format!("{major}.{minor}.{build}")
 }
 
 fn sanitize_identifier(input: &str, replacement: char, to_lowercase: bool) -> String {
@@ -1277,20 +1183,26 @@ mod tests {
             assert!(xml.contains(&format!("Id=\"{file_id}\"")), "{xml}");
         }
 
-        // Both GUI executables get Start Menu and Desktop shortcuts; the
-        // non-GUI one gets none.
+        // Like go-msi, both GUI executables get Start Menu shortcuts and no
+        // Desktop shortcuts; the non-GUI executable gets none.
         for shortcut in [
             "multibin_exe_StartMenuShortcut",
             "multibin_exe_StartMenuComponent",
             "multibin_tool_exe_StartMenuShortcut",
-            "multibin_tool_exe_DesktopShortcut",
+            "multibin_tool_exe_StartMenuShortcut",
         ] {
             assert!(xml.contains(shortcut), "{shortcut} missing from:\n{xml}");
         }
         assert!(
-            !xml.contains("multibin_helper_exe_DesktopShortcut"),
+            !xml.contains("DesktopShortcut"),
+            "go-msi creates Start Menu shortcuts only:\n{xml}"
+        );
+        assert!(
+            !xml.contains("multibin_helper_exe_StartMenuShortcut"),
             "a non-GUI executable must not get a shortcut:\n{xml}"
         );
+        assert!(xml.contains(r#"Name="multibin""#), "{xml}");
+        assert!(xml.contains(r#"Version="0.1.0""#), "{xml}");
 
         // The service is declared on the component of its executable.
         assert_eq!(
@@ -1331,12 +1243,9 @@ mod tests {
             "the service must be declared on the component that hosts it"
         );
 
-        // A service is started by the installer, so the exit dialog does not
-        // offer to launch the executable.
-        assert!(
-            xml.contains(r#"Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="0""#),
-            "{xml}"
-        );
+        // go-msi's exit dialog has no application-launch custom action.
+        assert!(!xml.contains("LaunchApplication"), "{xml}");
+        assert!(!xml.contains("WIXUI_EXITDIALOGOPTIONALCHECKBOX"), "{xml}");
     }
 
     /// `[package.metadata.bundle.msi] upgrade_code` pins the `UpgradeCode`

@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ const CABINET_MAX_SIZE: u64 = 0x1000_0000;
 const FILE_ATTR_VITAL: u16 = 0x200;
 
 // The name of the installer package's sole Feature:
-const MAIN_FEATURE_NAME: &str = "MainFeature";
+const MAIN_FEATURE_NAME: &str = "DefaultFeature";
 
 // A v4 UUID that was generated specifically for cargo-bundle, to be used as a
 // namespace for generating v5 UUIDs from bundle identifier strings.
@@ -97,11 +97,9 @@ struct ServiceBinding {
 }
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
-    common::print_warning("MSI bundle support is still experimental.")?;
-
-    let msi_name = format!("{}.msi", settings.bundle_name());
+    let msi_name = format!("{}.msi", settings.package_name());
     common::print_bundling(&msi_name)?;
-    let base_dir = settings.project_out_directory().join("bundle/msi");
+    let base_dir = settings.project_out_directory().join("bundle").join("msi");
     let msi_path = base_dir.join(&msi_name);
     let mut package =
         new_empty_package(&msi_path).with_context(|| "Failed to initialize MSI package")?;
@@ -136,7 +134,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     .with_context(|| "Failed to generate Directory table")?;
     create_feature_table(&mut package, settings)
         .with_context(|| "Failed to generate Feature table")?;
-    create_component_table(&mut package, guid, &directories, &bindings.extras)
+    create_component_table(&mut package, guid, &directories, &bindings.extras, settings)
         .with_context(|| "Failed to generate Component table")?;
     create_feature_components_table(&mut package, &directories, &bindings.extras)
         .with_context(|| "Failed to generate FeatureComponents table")?;
@@ -152,28 +150,18 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     if !gui_executables.is_empty() {
         create_shortcut_table(&mut package, settings, &gui_executables, &bindings)
             .with_context(|| "Failed to generate Shortcut table")?;
-        create_create_folder_table(&mut package, &gui_executables, &bindings)
-            .with_context(|| "Failed to generate CreateFolder table")?;
+        create_registry_table(&mut package, settings, &gui_executables, &bindings)
+            .with_context(|| "Failed to generate Registry table")?;
+        create_remove_file_table(&mut package, &gui_executables, &bindings)
+            .with_context(|| "Failed to generate RemoveFile table")?;
     }
-    create_install_execute_sequence_table(
+    super::msi_ui::create_tables(
         &mut package,
-        !bindings.services.is_empty(),
+        settings,
         !gui_executables.is_empty(),
+        !bindings.services.is_empty(),
     )
-    .with_context(|| "Failed to generate InstallExecuteSequence table")?;
-    create_install_ui_sequence_table(&mut package, &cabinets)
-        .with_context(|| "Failed to generate InstallUISequence table")?;
-    create_dialog_table(&mut package, &cabinets)
-        .with_context(|| "Failed to generate Dialog table")?;
-    create_control_table(&mut package, &cabinets)
-        .with_context(|| "Failed to generate Control table")?;
-    create_control_event_table(&mut package, &cabinets)
-        .with_context(|| "Failed to generate ControlEvent table")?;
-    create_event_mapping_table(&mut package, &cabinets)
-        .with_context(|| "Failed to generate EventMapping table")?;
-    create_text_style_table(&mut package, &cabinets)
-        .with_context(|| "Failed to generate TextStyle table")?;
-    // TODO: Create other needed tables.
+    .with_context(|| "Failed to generate go-msi-compatible installer UI")?;
 
     // Create the app icon only when a supported source image was encoded.
     // An Icon row with an empty stream makes PublishProduct fail (error 2612).
@@ -184,7 +172,9 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
             "Icon",
             vec![
                 msi::Column::build("Name").primary_key().id_string(72),
-                msi::Column::build("Data").binary(),
+                msi::Column::build("Data")
+                    .category(msi::Category::Binary)
+                    .binary(),
             ],
         )?;
         let icon_name = app_icon_name(settings);
@@ -198,8 +188,98 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     }
 
     package.flush()?;
+    drop(package);
+    normalize_validation_categories(&msi_path)?;
     signing::sign_windows_artifact(settings, &msi_path)?;
     Ok(vec![msi_path])
+}
+
+// The `msi` crate spells the Guid category as `GUID`, which ICE03 rejects.
+// Walk the MSI string pool and fix only whole `GUID` entries in `_StringData`;
+// no table rows, user-visible strings, offsets, or reference counts change.
+fn normalize_validation_categories(msi_path: &Path) -> crate::Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(msi_path)?;
+    let mut compound = cfb::CompoundFile::open(file)?;
+    let mut pool = Vec::new();
+    compound
+        .open_stream(encode_msi_stream_name("_StringPool"))?
+        .read_to_end(&mut pool)?;
+    let mut data = Vec::new();
+    compound
+        .open_stream(encode_msi_stream_name("_StringData"))?
+        .read_to_end(&mut data)?;
+
+    let mut pool_offset = 4usize; // codepage and long-reference flags
+    let mut data_offset = 0usize;
+    while pool_offset + 4 <= pool.len() {
+        let short_length = u16::from_le_bytes([pool[pool_offset], pool[pool_offset + 1]]);
+        let refcount = u16::from_le_bytes([pool[pool_offset + 2], pool[pool_offset + 3]]);
+        pool_offset += 4;
+        let length = if short_length == 0 && refcount > 0 {
+            if pool_offset + 4 > pool.len() {
+                anyhow::bail!("Truncated MSI string pool");
+            }
+            let length = u32::from_le_bytes([
+                pool[pool_offset],
+                pool[pool_offset + 1],
+                pool[pool_offset + 2],
+                pool[pool_offset + 3],
+            ]);
+            pool_offset += 4;
+            length as usize
+        } else {
+            short_length as usize
+        };
+        if data_offset + length > data.len() {
+            anyhow::bail!("Truncated MSI string data");
+        }
+        if length == 4 && &data[data_offset..data_offset + 4] == b"GUID" {
+            data[data_offset..data_offset + 4].copy_from_slice(b"Guid");
+        }
+        data_offset += length;
+    }
+    compound
+        .create_stream(encode_msi_stream_name("_StringData"))?
+        .write_all(&data)?;
+    Ok(())
+}
+
+// Windows Installer encodes table and stream names in its compound files.
+fn encode_msi_stream_name(name: &str) -> String {
+    fn base64(character: char) -> Option<u32> {
+        match character {
+            '0'..='9' => Some(character as u32 - '0' as u32),
+            'A'..='Z' => Some(10 + character as u32 - 'A' as u32),
+            'a'..='z' => Some(36 + character as u32 - 'a' as u32),
+            '.' => Some(62),
+            '_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut output = "\u{4840}".to_string();
+    let mut characters = name.chars().peekable();
+    while let Some(first) = characters.next() {
+        if let Some(first_value) = base64(first) {
+            if let Some(&second) = characters.peek()
+                && let Some(second_value) = base64(second)
+            {
+                output.push(
+                    char::from_u32(0x3800 + (second_value << 6) + first_value)
+                        .expect("MSI stream-name character"),
+                );
+                characters.next();
+                continue;
+            }
+            output.push(char::from_u32(0x4800 + first_value).expect("MSI stream-name character"));
+        } else {
+            output.push(first);
+        }
+    }
+    output
 }
 
 fn new_empty_package(msi_path: &Path) -> crate::Result<Package> {
@@ -240,7 +320,8 @@ fn generate_package_guid(settings: &Settings) -> Uuid {
 // `RemoveExistingProducts` then removes those products.  Must be a public
 // (uppercase) property and is listed in `SecureCustomProperties` so it
 // survives when the installer runs elevated.
-const UPGRADE_ACTION_PROPERTY: &str = "RELATEDPRODUCTS";
+const NEWER_VERSION_ACTION_PROPERTY: &str = "NEWERVERSIONDETECTED";
+const OLDER_VERSION_ACTION_PROPERTY: &str = "OLDERVERSIONBEINGUPGRADED";
 
 // Generates the UpgradeCode for the package.
 //
@@ -255,7 +336,7 @@ fn generate_upgrade_code(settings: &Settings) -> Uuid {
         return upgrade_code;
     }
     let namespace = Uuid::from_bytes(UUID_NAMESPACE);
-    let product_name = settings.bundle_name();
+    let product_name = settings.package_name();
     let manufacturer = settings
         .authors_comma_separated()
         .filter(|s| !s.is_empty())
@@ -275,7 +356,9 @@ fn is_64bit(settings: &Settings) -> bool {
 // package must install into `ProgramFiles64Folder`, otherwise it lands in
 // `Program Files (x86)`.
 fn program_files_directory(settings: &Settings) -> &'static str {
-    if is_64bit(settings) {
+    if !settings.msi_elevate() {
+        "LocalAppDataFolder"
+    } else if is_64bit(settings) {
         "ProgramFiles64Folder"
     } else {
         "ProgramFilesFolder"
@@ -288,9 +371,9 @@ fn set_summary_info(package: &mut Package, package_guid: Uuid, settings: &Settin
     // The code page must be set before any string properties (MSDN).
     summary_info.set_codepage(msi::CodePage::Windows1252);
     summary_info.set_creation_time_to_now();
-    summary_info.set_subject(settings.bundle_name().to_string());
+    summary_info.set_subject(settings.package_name().to_string());
     summary_info.set_uuid(package_guid);
-    summary_info.set_comments(settings.short_description().to_string());
+    summary_info.set_comments("Windows Installer Package".to_string());
     if let Some(authors) = settings.authors_comma_separated() {
         summary_info.set_author(authors);
     }
@@ -315,7 +398,10 @@ fn create_property_table(
     package_guid: Uuid,
     settings: &Settings,
 ) -> crate::Result<()> {
-    let authors = settings.authors_comma_separated().unwrap_or_default();
+    let authors = settings
+        .authors_comma_separated()
+        .filter(|authors| !authors.is_empty())
+        .unwrap_or_else(|| settings.package_name().to_string());
     package.create_table(
         "Property",
         vec![
@@ -338,32 +424,35 @@ fn create_property_table(
         ])
         .row(vec![
             msi::Value::from("ProductName"),
-            msi::Value::from(settings.bundle_name()),
+            msi::Value::from(settings.package_name()),
         ])
         .row(vec![
             msi::Value::from("ProductVersion"),
-            msi::Value::from(settings.version_string().to_string()),
+            msi::Value::from(msi_product_version(&settings.version_string().to_string())),
         ])
         .row(vec![
             msi::Value::from("DefaultUIFont"),
-            msi::Value::from("DefaultFont"),
-        ])
-        .row(vec![msi::Value::from("Mode"), msi::Value::from("Install")])
-        .row(vec![
-            msi::Value::from("Text_action"),
-            msi::Value::from("installation"),
+            msi::Value::from("WixUI_Font_Normal"),
         ])
         .row(vec![
-            msi::Value::from("Text_agent"),
-            msi::Value::from("installer"),
+            msi::Value::from("WixUIRMOption"),
+            msi::Value::from("UseRM"),
         ])
         .row(vec![
-            msi::Value::from("Text_Doing"),
-            msi::Value::from("installing"),
+            msi::Value::from("WIXUI_INSTALLDIR"),
+            msi::Value::from("INSTALLDIR"),
         ])
         .row(vec![
-            msi::Value::from("Text_done"),
-            msi::Value::from("installed"),
+            msi::Value::from("WIXUI_DONTVALIDATEPATH"),
+            msi::Value::from("1"),
+        ])
+        .row(vec![
+            msi::Value::from("WixUI_Mode"),
+            msi::Value::from("InstallDir"),
+        ])
+        .row(vec![
+            msi::Value::from("ErrorDialog"),
+            msi::Value::from("ErrorDlg"),
         ]);
 
     // `ALLUSERS=1` declares a per-machine install, which is what Windows
@@ -374,8 +463,8 @@ fn create_property_table(
         insert = insert.row(vec![msi::Value::from("ALLUSERS"), msi::Value::from("1")]);
     }
 
-    // The stable UpgradeCode plus the property that receives the product
-    // codes found by `FindRelatedProducts`.
+    // The stable UpgradeCode plus the properties that receive related
+    // product codes during downgrade detection and major upgrades.
     insert = insert
         .row(vec![
             msi::Value::from("UpgradeCode"),
@@ -383,7 +472,9 @@ fn create_property_table(
         ])
         .row(vec![
             msi::Value::from("SecureCustomProperties"),
-            msi::Value::from(UPGRADE_ACTION_PROPERTY),
+            msi::Value::from(format!(
+                "{NEWER_VERSION_ACTION_PROPERTY};{OLDER_VERSION_ACTION_PROPERTY}"
+            )),
         ]);
 
     package.insert_rows(insert)?;
@@ -393,11 +484,10 @@ fn create_property_table(
 // Creates and populates the `Upgrade` table, which is what
 // `FindRelatedProducts` and `RemoveExistingProducts` act on.
 //
-// The single row matches every installed product carrying our UpgradeCode:
-// the version bounds bracket every version Windows Installer can express
-// (inclusive on both ends), `Language` is null so all languages match, and
-// `Remove` is null so the whole related product is removed (`REMOVE=ALL`)
-// rather than just some of its features.
+// Like go-msi, one row detects the same or a newer version so a launch
+// condition can refuse to downgrade, and another removes older versions.
+// `Language` is null so all languages match, and `Remove` is null so the
+// whole related product is removed (`REMOVE=ALL`).
 fn create_upgrade_table(package: &mut Package, settings: &Settings) -> crate::Result<()> {
     package.create_table(
         "Upgrade",
@@ -425,17 +515,30 @@ fn create_upgrade_table(package: &mut Package, settings: &Settings) -> crate::Re
             msi::Column::build("ActionProperty").id_string(72),
         ],
     )?;
-    package.insert_rows(msi::Insert::into("Upgrade").row(vec![
-        msi::Value::from(generate_upgrade_code(settings)),
-        msi::Value::from("0.0.0.0"),
-        msi::Value::from("255.255.65535"),
-        msi::Value::Null,
-        // msidbUpgradeAttributesVersionMinInclusive |
-        // msidbUpgradeAttributesVersionMaxInclusive.
-        msi::Value::Int(0x100 | 0x200),
-        msi::Value::Null,
-        msi::Value::from(UPGRADE_ACTION_PROPERTY),
-    ]))?;
+    let version = msi_product_version(&settings.version_string().to_string());
+    package.insert_rows(
+        msi::Insert::into("Upgrade")
+            .row(vec![
+                msi::Value::from(generate_upgrade_code(settings)),
+                msi::Value::Str(version.clone()),
+                msi::Value::Null,
+                msi::Value::Null,
+                // VersionMinInclusive | OnlyDetect.
+                msi::Value::Int(0x100 | 0x2),
+                msi::Value::Null,
+                msi::Value::from(NEWER_VERSION_ACTION_PROPERTY),
+            ])
+            .row(vec![
+                msi::Value::from(generate_upgrade_code(settings)),
+                msi::Value::from("0.0.0"),
+                msi::Value::Str(version),
+                msi::Value::Null,
+                // VersionMinInclusive; VersionMax remains exclusive.
+                msi::Value::Int(0x100),
+                msi::Value::Null,
+                msi::Value::from(OLDER_VERSION_ACTION_PROPERTY),
+            ]),
+    )?;
     Ok(())
 }
 
@@ -545,6 +648,15 @@ fn msi_file_version(version: &str) -> String {
     format_windows_version((major << 16) | minor, (patch << 16) | revision)
 }
 
+// go-msi uses three numeric components for ProductVersion and its upgrade
+// rows, while the File table retains the fourth revision component.
+fn msi_product_version(version: &str) -> String {
+    msi_file_version(version)
+        .rsplit_once('.')
+        .map(|(product, _revision)| product.to_string())
+        .expect("an MSI file version always has four components")
+}
+
 // Gives every resource a unique, identifier-safe `File` table key.
 fn assign_file_keys(resources: &mut [ResourceInfo]) {
     let mut used = HashSet::new();
@@ -558,6 +670,40 @@ fn assign_file_keys(resources: &mut [ResourceInfo]) {
         }
         resource.file_key = key;
     }
+}
+
+// Encodes a filesystem name for MSI's Filename/DefaultDir columns. Long
+// names use `short|long`; the text after `|` remains the installed name.
+fn short_long_filename(name: &str, key: &str) -> String {
+    let mut parts = name.split('.');
+    let base = parts.next().unwrap_or_default();
+    let extension = parts.next();
+    let short = !base.is_empty()
+        && base.len() <= 8
+        && extension.is_none_or(|extension| extension.len() <= 3)
+        && parts.next().is_none()
+        && name.chars().all(|character| {
+            character.is_ascii_graphic()
+                && !matches!(
+                    character,
+                    ' ' | '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        });
+    if short {
+        return name.to_string();
+    }
+    let prefix: String = key
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
+        .take(6)
+        .collect::<String>()
+        .to_uppercase();
+    let prefix = if prefix.is_empty() {
+        "FILE".to_string()
+    } else {
+        prefix
+    };
+    format!("{prefix}~1|{name}")
 }
 
 // Sanitizes a file name into an MSI identifier: it must start with a letter
@@ -597,7 +743,7 @@ fn collect_directory_info(
         DirectoryInfo {
             key: "INSTALLDIR".to_string(),
             parent_key: program_files_directory(settings).to_string(),
-            name: settings.bundle_name().to_string(),
+            name: settings.package_name().to_string(),
             files: Vec::new(),
         },
     );
@@ -644,8 +790,8 @@ struct ComponentBindings {
     extras: Vec<ExtraComponentInfo>,
     // The component key of every executable that has one of its own.
     executables: HashMap<String, String>,
-    // The `File` table key of every executable, by file name.
-    file_keys: HashMap<String, String>,
+    // Registry-keyed components that own go-msi-style Start Menu shortcuts.
+    shortcuts: HashMap<String, String>,
 }
 
 fn collect_component_bindings(
@@ -657,23 +803,8 @@ fn collect_component_bindings(
         services: Vec::new(),
         extras: Vec::new(),
         executables: HashMap::new(),
-        file_keys: HashMap::new(),
+        shortcuts: HashMap::new(),
     };
-    for executable in settings.executables() {
-        let file_key = resources
-            .iter()
-            .find(|resource| resource.filename == executable.file_name())
-            .map(|resource| resource.file_key.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Bundled executable `{}` was not found",
-                    executable.file_name()
-                )
-            })?;
-        bindings
-            .file_keys
-            .insert(executable.file_name().to_string(), file_key);
-    }
     let mut service_hosts = Vec::<String>::new();
     if let Some(services) = settings.services() {
         for service in services.values() {
@@ -690,6 +821,17 @@ fn collect_component_bindings(
         bindings
             .executables
             .insert(file_name.to_string(), component);
+        if executable.is_gui() {
+            let shortcut_index = bindings.shortcuts.len();
+            let registry_key = format!("ShortcutRegistry{shortcut_index}");
+            let component = format!("ApplicationShortcuts{shortcut_index}");
+            bindings.extras.push(ExtraComponentInfo {
+                key: component.clone(),
+                directory_key: PROGRAM_MENU_DIR.to_string(),
+                key_path: registry_key,
+            });
+            bindings.shortcuts.insert(file_name.to_string(), component);
+        }
     }
     for (index, (key, service)) in settings.services().into_iter().flatten().enumerate() {
         let service_name = service.service_name(key);
@@ -853,7 +995,7 @@ fn generate_resource_cabinets(
 }
 
 // The name of the directory that holds this product's Start Menu shortcuts.
-const PROGRAM_MENU_DIR: &str = "ProgramMenuDir";
+const PROGRAM_MENU_DIR: &str = "ProgramMenuSubfolder";
 
 // Creates and populates the `Directory` database table for the package.
 // `start_menu_folder` is the name of the Start Menu subfolder that holds the
@@ -882,7 +1024,7 @@ fn create_directory_table(
         rows.push(vec![
             msi::Value::Str(directory.key.clone()),
             msi::Value::Str(directory.parent_key.clone()),
-            msi::Value::Str(directory.name.clone()),
+            msi::Value::Str(short_long_filename(&directory.name, &directory.key)),
         ]);
     }
     let mut insert = msi::Insert::into("Directory")
@@ -906,14 +1048,9 @@ fn create_directory_table(
                 msi::Value::from("."),
             ])
             .row(vec![
-                msi::Value::from("DesktopFolder"),
-                msi::Value::from("TARGETDIR"),
-                msi::Value::from("."),
-            ])
-            .row(vec![
                 msi::Value::from(PROGRAM_MENU_DIR),
                 msi::Value::from("ProgramMenuFolder"),
-                msi::Value::Str(folder),
+                msi::Value::Str(short_long_filename(&folder, PROGRAM_MENU_DIR)),
             ]);
     }
     package.insert_rows(insert.rows(rows))?;
@@ -925,7 +1062,7 @@ fn create_directory_table(
 // invalid in file names.
 fn start_menu_folder_name(settings: &Settings) -> String {
     settings
-        .bundle_name()
+        .package_name()
         .chars()
         .map(|c| match c {
             '|' | ':' | '*' | '?' | '"' | '<' | '>' | '/' | '\\' => '_',
@@ -942,7 +1079,7 @@ fn app_icon_name(settings: &Settings) -> String {
 
 // Creates and populates the `Feature` database table for the package.  The
 // package will have a single main feature that installs everything.
-fn create_feature_table(package: &mut Package, settings: &Settings) -> crate::Result<()> {
+fn create_feature_table(package: &mut Package, _settings: &Settings) -> crate::Result<()> {
     package.create_table(
         "Feature",
         vec![
@@ -970,12 +1107,12 @@ fn create_feature_table(package: &mut Package, settings: &Settings) -> crate::Re
     package.insert_rows(msi::Insert::into("Feature").row(vec![
         msi::Value::from(MAIN_FEATURE_NAME),
         msi::Value::Null,
-        msi::Value::from(settings.bundle_name()),
         msi::Value::Null,
+        msi::Value::Null,
+        msi::Value::Int(2),
         msi::Value::Int(1),
-        msi::Value::Int(1),
-        msi::Value::from("INSTALLDIR"),
-        msi::Value::Int(24),
+        msi::Value::Null,
+        msi::Value::Int(0),
     ]))?;
     Ok(())
 }
@@ -987,6 +1124,7 @@ fn create_component_table(
     package_guid: Uuid,
     directories: &[DirectoryInfo],
     extra_components: &[ExtraComponentInfo],
+    settings: &Settings,
 ) -> crate::Result<()> {
     package.create_table(
         "Component",
@@ -1017,7 +1155,7 @@ fn create_component_table(
                 msi::Value::Str(directory.key.clone()),
                 msi::Value::from(uuid),
                 msi::Value::Str(directory.key.clone()),
-                msi::Value::Int(0),
+                msi::Value::Int(if is_64bit(settings) { 0x100 } else { 0 }),
                 msi::Value::Null,
                 msi::Value::Str(directory.files[0].clone()),
             ]);
@@ -1029,7 +1167,14 @@ fn create_component_table(
             msi::Value::Str(extra.key.clone()),
             msi::Value::from(uuid),
             msi::Value::Str(extra.directory_key.clone()),
-            msi::Value::Int(0),
+            msi::Value::Int(
+                if is_64bit(settings) { 0x100 } else { 0 }
+                    | if extra.key_path.starts_with("ShortcutRegistry") {
+                        0x4
+                    } else {
+                        0
+                    },
+            ),
             msi::Value::Null,
             msi::Value::Str(extra.key_path.clone()),
         ]);
@@ -1050,7 +1195,7 @@ fn create_feature_components_table(
         vec![
             msi::Column::build("Feature_")
                 .primary_key()
-                .foreign_key("Component", 1)
+                .foreign_key("Feature", 1)
                 .id_string(38),
             msi::Column::build("Component_")
                 .primary_key()
@@ -1156,13 +1301,17 @@ fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::
             rows.push(vec![
                 msi::Value::Str(resource.file_key.clone()),
                 msi::Value::Str(resource.component_key.clone()),
-                msi::Value::Str(resource.filename.clone()),
+                msi::Value::Str(short_long_filename(&resource.filename, &resource.file_key)),
                 msi::Value::Int(resource.size as i32),
                 resource
                     .version
                     .as_ref()
                     .map_or(msi::Value::Null, |version| msi::Value::Str(version.clone())),
-                msi::Value::Null,
+                if resource.version.is_some() {
+                    msi::Value::from(msi::LanguageId::from_tag("en-US"))
+                } else {
+                    msi::Value::Null
+                },
                 msi::Value::from(FILE_ATTR_VITAL),
                 msi::Value::Int(sequence),
             ]);
@@ -1284,8 +1433,8 @@ fn create_service_control_table(
     Ok(())
 }
 
-// Creates and populates the `Shortcut` database table, with a Start Menu and
-// a Desktop shortcut for every GUI executable.
+// Creates and populates the `Shortcut` database table, with go-msi's
+// Start Menu shortcut for every GUI executable.
 fn create_shortcut_table(
     package: &mut Package,
     settings: &Settings,
@@ -1341,53 +1490,109 @@ fn create_shortcut_table(
     let mut rows = Vec::new();
     for (index, executable) in gui_executables.iter().enumerate() {
         let component = bindings
-            .executables
+            .shortcuts
             .get(executable.file_name())
-            .ok_or_else(|| anyhow::anyhow!("Executable `{}` has no component", executable.name()))?
-            .clone();
-        let file_key = bindings
-            .file_keys
-            .get(executable.file_name())
-            .ok_or_else(|| anyhow::anyhow!("Executable `{}` has no file key", executable.name()))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Executable `{}` has no shortcut component",
+                    executable.name()
+                )
+            })?
             .clone();
         let display_name = executable
             .display_name()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| executable.name());
         let name = shortcut_file_name(display_name, executable.file_name());
-        let target = format!("[#{file_key}]");
+        let target = format!("[INSTALLDIR]\\{}", executable.file_name());
         let description = executable
             .description()
             .filter(|description| !description.is_empty());
-        for (suffix, directory) in [("Menu", PROGRAM_MENU_DIR), ("Desktop", "DesktopFolder")] {
-            rows.push(vec![
-                msi::Value::Str(format!("SHT{index}_{suffix}")),
-                msi::Value::Str(directory.to_string()),
-                msi::Value::Str(name.clone()),
-                msi::Value::Str(component.clone()),
-                msi::Value::Str(target.clone()),
-                msi::Value::Null, // Arguments
-                optional_string(description),
-                msi::Value::Null, // Hotkey
-                msi::Value::Str(icon_name.clone()),
-                msi::Value::Int(0),                        // IconIndex
-                msi::Value::Null,                          // ShowCmd
-                msi::Value::Str("INSTALLDIR".to_string()), // WkDir
-                msi::Value::Null,                          // DisplayResourceDLL
-                msi::Value::Null,                          // DisplayResourceId
-                msi::Value::Null,                          // DescriptionResourceDLL
-                msi::Value::Null,                          // DescriptionResourceId
-            ]);
-        }
+        let has_configured_icon = settings.icon_files().next().is_some();
+        rows.push(vec![
+            msi::Value::Str(format!("ApplicationShortcut{index}")),
+            msi::Value::Str(PROGRAM_MENU_DIR.to_string()),
+            msi::Value::Str(name.clone()),
+            msi::Value::Str(component.clone()),
+            msi::Value::Str(target),
+            msi::Value::Null, // Arguments
+            optional_string(description),
+            msi::Value::Null, // Hotkey
+            if has_configured_icon {
+                msi::Value::Str(icon_name.clone())
+            } else {
+                msi::Value::Null
+            },
+            if has_configured_icon {
+                msi::Value::Int(0)
+            } else {
+                msi::Value::Null
+            },
+            msi::Value::Null,                          // ShowCmd
+            msi::Value::Str("INSTALLDIR".to_string()), // WkDir
+            msi::Value::Null,                          // DisplayResourceDLL
+            msi::Value::Null,                          // DisplayResourceId
+            msi::Value::Null,                          // DescriptionResourceDLL
+            msi::Value::Null,                          // DescriptionResourceId
+        ]);
     }
     package.insert_rows(msi::Insert::into("Shortcut").rows(rows))?;
     Ok(())
 }
 
-// Creates and populates the `CreateFolder` database table, which links the
-// Start Menu folder to a component so that the installer creates it on
-// install and removes it, when empty, on uninstall.
-fn create_create_folder_table(
+// go-msi uses a per-user registry value for each Start Menu shortcut.
+fn create_registry_table(
+    package: &mut Package,
+    settings: &Settings,
+    gui_executables: &[&Executable],
+    bindings: &ComponentBindings,
+) -> crate::Result<()> {
+    package.create_table(
+        "Registry",
+        vec![
+            msi::Column::build("Registry").primary_key().id_string(72),
+            msi::Column::build("Root").int16(),
+            msi::Column::build("Key")
+                .category(msi::Category::RegPath)
+                .string(255),
+            msi::Column::build("Name").nullable().formatted_string(255),
+            msi::Column::build("Value").nullable().formatted_string(0),
+            msi::Column::build("Component_")
+                .foreign_key("Component", 1)
+                .id_string(72),
+        ],
+    )?;
+    let manufacturer = settings
+        .authors_comma_separated()
+        .filter(|authors| !authors.is_empty())
+        .unwrap_or_else(|| settings.package_name().to_string());
+    let key = format!("Software\\{manufacturer}\\{}", settings.package_name());
+    let mut rows = Vec::new();
+    for (index, executable) in gui_executables.iter().enumerate() {
+        let component = bindings
+            .shortcuts
+            .get(executable.file_name())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Executable `{}` has no shortcut component",
+                    executable.name()
+                )
+            })?;
+        rows.push(vec![
+            msi::Value::Str(format!("ShortcutRegistry{index}")),
+            msi::Value::Int(1), // HKCU
+            msi::Value::Str(key.clone()),
+            msi::Value::Str(format!("installed{index}")),
+            msi::Value::from("#1"),
+            msi::Value::Str(component.clone()),
+        ]);
+    }
+    package.insert_rows(msi::Insert::into("Registry").rows(rows))?;
+    Ok(())
+}
+
+// Removes go-msi's Start Menu product folder during uninstall.
+fn create_remove_file_table(
     package: &mut Package,
     gui_executables: &[&Executable],
     bindings: &ComponentBindings,
@@ -1395,25 +1600,30 @@ fn create_create_folder_table(
     let Some(entry) = gui_executables.first() else {
         return Ok(());
     };
-    let Some(component) = bindings.executables.get(entry.file_name()) else {
+    let Some(component) = bindings.shortcuts.get(entry.file_name()) else {
         return Ok(());
     };
     package.create_table(
-        "CreateFolder",
+        "RemoveFile",
         vec![
-            msi::Column::build("Directory_")
-                .primary_key()
-                .foreign_key("Directory", 1)
-                .id_string(72),
+            msi::Column::build("FileKey").primary_key().id_string(72),
             msi::Column::build("Component_")
-                .primary_key()
                 .foreign_key("Component", 1)
                 .id_string(72),
+            msi::Column::build("FileName")
+                .nullable()
+                .category(msi::Category::Filename)
+                .string(255),
+            msi::Column::build("DirProperty").id_string(72),
+            msi::Column::build("InstallMode").int16(),
         ],
     )?;
-    package.insert_rows(msi::Insert::into("CreateFolder").row(vec![
+    package.insert_rows(msi::Insert::into("RemoveFile").row(vec![
         msi::Value::from(PROGRAM_MENU_DIR),
         msi::Value::Str(component.clone()),
+        msi::Value::Null,
+        msi::Value::from(PROGRAM_MENU_DIR),
+        msi::Value::Int(2), // msidbRemoveFileInstallModeOnRemove
     ]))?;
     Ok(())
 }
@@ -1439,509 +1649,22 @@ fn shortcut_file_name(display_name: &str, fallback: &str) -> String {
         .collect();
     let trimmed = sanitized.trim().trim_end_matches([' ', '.']);
     if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
+        return fallback.to_string();
+    }
+    let mut parts = trimmed.split('.');
+    let base = parts.next().unwrap_or_default();
+    let extension = parts.next();
+    let short_filename = !base.is_empty()
+        && base.len() <= 8
+        && extension.is_none_or(|extension| extension.len() <= 3)
+        && parts.next().is_none();
+    if short_filename {
         trimmed.to_string()
+    } else {
+        // MSI's Filename category uses `short|long`, so labels with spaces
+        // or long components need an 8.3-compatible short-name prefix.
+        format!("SHORTCUT|{trimmed}")
     }
-}
-
-fn create_install_execute_sequence_table(
-    package: &mut Package,
-    has_services: bool,
-    has_shortcuts: bool,
-) -> crate::Result<()> {
-    package.create_table(
-        "InstallExecuteSequence",
-        vec![
-            msi::Column::build("Action").primary_key().id_string(72),
-            msi::Column::build("Condition")
-                .nullable()
-                .category(msi::Category::Condition)
-                .string(255),
-            msi::Column::build("Sequence")
-                .nullable()
-                .range(-4, 0x7fff)
-                .int16(),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    let mut actions: Vec<(&str, &str, i32)> = vec![
-        //("LaunchConditions", "", 100), // Requires a LaunchCondition table
-        ("FindRelatedProducts", "NOT Installed", 200),
-        //("AppSearch", "", 400), // Requires a Signature table
-        //("CCPSearch", "NOT Installed", 500), // Requires a Signature or *Locator table
-        //("RMCCPSearch", "NOT Installed", 600), // Requires the CCP_DRIVE property and a DrLocator table
-        ("ValidateProductID", "", 700),
-        ("CostInitialize", "", 800),
-        ("FileCost", "", 900),
-        ("CostFinalize", "", 1000),
-        ("SetODBCFolders", "", 1100),
-        //("MigrateFeatureStates", "", 1200),
-        ("InstallValidate", "", 1400),
-        // Scheduled between InstallValidate and InstallInitialize so the
-        // previous version is uninstalled (stopping its services) before a
-        // single byte of the new version is written.
-        ("RemoveExistingProducts", "", 1450),
-        ("InstallInitialize", "", 1500),
-        ("AllocateRegistrySpace", "NOT Installed", 1550),
-        ("ProcessComponents", "", 1600),
-        ("UnpublishComponents", "", 1700),
-        ("UnpublishFeatures", "", 1800),
-        ("UnregisterComPlus", "", 2100),
-        //("SelfUnregModules", "", 2200), // Requires a SelfReg table
-        //("UnregisterTypeLibraries", "", 2300), // Requires a TypeLib table
-        //("RemoveODBC", "", 2400), // Requires an ODBC* table
-        //("UnregisterFonts", "", 2500), // Requires a Font table
-        //("RemoveRegistryValues", "", 2600), // Requires a Registry table
-        //("UnregisterClassInfo", "", 2700), // Requires a Class table
-        //("UnregisterExtensionInfo", "", 2800), // Requires an Extension table
-        //("UnregisterProgIdInfo", "", 2900), // Requires ProgId, Extension or Class table
-        //("UnregisterMIMEInfo", "", 3000), // Requires a MIME table
-        //("RemoveIniValues", "", 3100), // Requires an IniFile table
-        //("RemoveEnvironmentStrings", "", 3300), // Requires an Environment table
-        //("RemoveDuplicateFiles", "", 3400), // Requires a DuplicateFile table
-        ("RemoveFiles", "", 3500),
-        ("RemoveFolders", "", 3600),
-        ("CreateFolders", "", 3700),
-        ("MoveFiles", "", 3800),
-        ("InstallFiles", "", 4000),
-        //("PatchFiles", "", 4090), // Requires a Patch table
-        //("DuplicateFiles", "", 4210), // Requires a DuplicateFile table
-        //("BindImage", "", 4300), // Requires a BindImage table
-        //("RegisterClassInfo", "", 4600), // Requires a Class table
-        //("RegisterExtensionInfo", "", 4700), // Requires an Extension table
-        //("RegisterProgIdInfo", "", 4800), // Requires a ProgId table
-        //("RegisterMIMEInfo", "", 4900), // Requires a MIME table
-        //("WriteRegistryValues", "", 5000), // Requires a Registry table
-        //("WriteIniValues", "", 5100), // Requires an IniFile table
-        //("WriteEnvironmentStrings", "", 5200), // Requires an Environment table
-        //("RegisterFonts", "", 5300), // Requires a Font table
-        //("InstallODBC", "", 5400), // Requires an ODBC* table
-        //("RegisterTypeLibraries", "", 5500), // Requires a TypeLib table
-        //("SelfRegModules", "", 5600), // Requires a SelfReg table
-        ("RegisterComPlus", "", 5700),
-        ("RegisterUser", "", 6000),
-        ("RegisterProduct", "", 6100),
-        ("PublishComponents", "", 6200),
-        ("PublishFeatures", "", 6300),
-        ("PublishProduct", "", 6400),
-        ("InstallFinalize", "", 6600),
-    ];
-    // These standard actions only run when the table they process exists.
-    if has_shortcuts {
-        actions.push(("RemoveShortcuts", "", 3200));
-        actions.push(("CreateShortcuts", "", 4500));
-    }
-    if has_services {
-        actions.push(("StopServices", "VersionNT", 1900));
-        actions.push(("DeleteServices", "VersionNT", 2000));
-        actions.push(("InstallServices", "VersionNT", 5800));
-        actions.push(("StartServices", "VersionNT", 5900));
-    }
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            if !action.1.is_empty() {
-                msi::Value::Str(action.1.to_string())
-            } else {
-                msi::Value::Null
-            },
-            msi::Value::Int(action.2),
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("InstallExecuteSequence").rows(rows))?;
-    Ok(())
-}
-
-fn create_install_ui_sequence_table(
-    package: &mut Package,
-    _cabinets: &[CabinetInfo],
-) -> crate::Result<()> {
-    package.create_table(
-        "InstallUISequence",
-        vec![
-            msi::Column::build("Action").primary_key().id_string(72),
-            msi::Column::build("Condition")
-                .nullable()
-                .category(msi::Category::Condition)
-                .string(255),
-            msi::Column::build("Sequence")
-                .nullable()
-                .range(-4, 0x7fff)
-                .int16(),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    let actions: [(&str, &str, i32); 10] = [
-        ("FatalErrorDialog", "", -3),
-        ("ExitDialog", "", -1),
-        //("LaunchConditions", "", 100), // Requires a LaunchCondition table
-        ("FindRelatedProducts", "NOT Installed", 200),
-        //("AppSearch", "", 400), // Requires a Signature table
-        //("CCPSearch", "NOT Installed", 500), // Requires a Signature or *Locator table
-        //("RMCCPSearch", "NOT Installed", 600), // Requires the CCP_DRIVE property and a DrLocator table
-        ("CostInitialize", "", 800),
-        ("FileCost", "", 900),
-        ("CostFinalize", "", 1000),
-        //("MigrateFeatureStates", "", 1200),
-        ("WelcomeDialog", "NOT Installed", 1230),
-        ("RemoveDialog", "Installed", 1240),
-        ("ProgressDialog", "", 1280),
-        ("ExecuteAction", "", 1300),
-    ];
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            if !action.1.is_empty() {
-                msi::Value::Str(action.1.to_string())
-            } else {
-                msi::Value::Null
-            },
-            msi::Value::Int(action.2),
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("InstallUISequence").rows(rows))?;
-    Ok(())
-}
-
-fn create_dialog_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> crate::Result<()> {
-    package.create_table(
-        "Dialog",
-        vec![
-            msi::Column::build("Dialog").primary_key().id_string(72),
-            msi::Column::build("HCentering").range(0, 100).int16(),
-            msi::Column::build("VCentering").range(0, 100).int16(),
-            msi::Column::build("Width").range(0, 0x7fff).int16(),
-            msi::Column::build("Height").range(0, 0x7fff).int16(),
-            msi::Column::build("Attributes")
-                .nullable()
-                .range(-4, 0x7fffffff)
-                .int32(),
-            msi::Column::build("Title")
-                .nullable()
-                .category(msi::Category::Formatted)
-                .string(128),
-            msi::Column::build("Control_First")
-                .category(msi::Category::Identifier)
-                .string(50),
-            msi::Column::build("Control_Default")
-                .nullable()
-                .category(msi::Category::Identifier)
-                .string(50),
-            msi::Column::build("Control_Cancel")
-                .nullable()
-                .category(msi::Category::Identifier)
-                .string(50),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    type DialogTableEntry<'a> = (
-        &'a str,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a str,
-    );
-    #[rustfmt::skip]
-    let actions: [DialogTableEntry; 6] = [
-        ("WelcomeDialog", 50, 50, 370, 270, 3, "[ProductName] Setup", "WelcomeInstall", "WelcomeInstall", "WelcomeInstall"),
-        ("RemoveDialog", 50, 50, 370, 270, 3, "[ProductName] Setup", "RemoveRemove", "RemoveRemove", "RemoveRemove"),
-        ("CancelDialog", 50, 10, 260, 85, 3, "[ProductName] Setup", "CancelNo", "CancelNo", "CancelNo"),
-        ("ProgressDialog", 50, 50, 370, 270, 1, "[ProductName] Setup", "ProgressCancel", "ProgressCancel", "ProgressCancel"),
-        ("ExitDialog", 50, 50, 370, 270, 3, "[ProductName] Setup", "ExitFinish", "ExitFinish", "ExitFinish"),
-        ("FatalErrorDialog", 50, 50, 370, 270, 3, "[ProductName] Setup", "FatalFinish", "FatalFinish", "FatalFinish"),
-    ];
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            msi::Value::Int(action.1),
-            msi::Value::Int(action.2),
-            msi::Value::Int(action.3),
-            msi::Value::Int(action.4),
-            msi::Value::Int(action.5),
-            msi::Value::Str(action.6.to_string()),
-            msi::Value::Str(action.7.to_string()),
-            if !action.8.is_empty() {
-                msi::Value::Str(action.8.to_string())
-            } else {
-                msi::Value::Null
-            },
-            if !action.9.is_empty() {
-                msi::Value::Str(action.9.to_string())
-            } else {
-                msi::Value::Null
-            },
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("Dialog").rows(rows))?;
-    Ok(())
-}
-
-fn create_control_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> crate::Result<()> {
-    package.create_table(
-        "Control",
-        vec![
-            msi::Column::build("Dialog_").primary_key().id_string(72),
-            msi::Column::build("Control").primary_key().id_string(50),
-            msi::Column::build("Type").id_string(20),
-            msi::Column::build("X").range(0, 0x7fff).int16(),
-            msi::Column::build("Y").range(0, 0x7fff).int16(),
-            msi::Column::build("Width").range(0, 0x7fff).int16(),
-            msi::Column::build("Height").range(0, 0x7fff).int16(),
-            msi::Column::build("Attributes")
-                .nullable()
-                .range(-4, 0x7fffffff)
-                .int32(),
-            msi::Column::build("Property").nullable().id_string(50),
-            msi::Column::build("Text")
-                .nullable()
-                .localizable()
-                .formatted_string(0),
-            msi::Column::build("Control_Next").nullable().id_string(50),
-            msi::Column::build("Help")
-                .nullable()
-                .localizable()
-                .category(msi::Category::Text)
-                .string(50),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    type ControlTableEntry<'a> = (
-        &'a str,
-        &'a str,
-        &'a str,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a str,
-    );
-    #[rustfmt::skip]
-    let actions: [ControlTableEntry; 38] = [
-        ("WelcomeDialog", "WelcomeDescription", "Text", 135, 70, 220, 50, 196611, "", "{\\DefaultFont}This will install [ProductName] on your computer. Click Install to continue or Cancel to exit the installer.", "", ""),
-        ("WelcomeDialog", "WelcomeTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}Welcome to the [ProductName] setup wizard", "", ""),
-        ("WelcomeDialog", "WelcomeCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "WelcomeBack", ""),
-        //("WelcomeDialog", "WelcomeBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "WelcomeBack", ""),
-        ("WelcomeDialog", "WelcomeBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "WelcomeInstall", ""),
-        ("WelcomeDialog", "WelcomeBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
-        ("WelcomeDialog", "WelcomeInstall", "PushButton", 236, 243, 56, 17, 3, "", "Install", "WelcomeCancel", ""),
-        ("RemoveDialog", "RemoveDescription", "Text", 135, 70, 220, 50, 196611, "", "This will remove [ProductName] from your computer. Click Remove to continue or Cancel to exit the uninstaller.", "", ""),
-        ("RemoveDialog", "RemoveTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}Uninstall [ProductName]", "", ""),
-        ("RemoveDialog", "RemoveCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "RemoveBack", ""),
-        //("RemoveDialog", "RemoveBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "RemoveBack", ""),
-        ("RemoveDialog", "RemoveBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "RemoveRemove", ""),
-        ("RemoveDialog", "RemoveBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
-        ("RemoveDialog", "RemoveRemove", "PushButton", 236, 243, 56, 17, 3, "", "Remove", "RemoveCancel", ""),
-        //("CancelDialog", "CancelIcon", "Icon", 15, 15, 24, 24, 5242881, "", "[InfoIcon]", "", "Information icon|"),
-        ("CancelDialog", "CancelNo", "PushButton", 132, 57, 56, 17, 3, "", "Continue", "CancelYes", ""),
-        ("CancelDialog", "CancelText", "Text", 48, 15, 194, 30, 3, "", "Do you want to abort [ProductName] [Text_action]?", "", ""),
-        ("CancelDialog", "CancelYes", "PushButton", 72, 57, 56, 17, 3, "", "Abort", "CancelNo", ""),
-        ("ProgressDialog", "ProgressTitle", "Text", 20, 15, 200, 15, 196611, "", "{\\BoldFont}[Text_Doing] [ProductName]", "", ""),
-        //("ProgressDialog", "ProgressBannerBitmap", "Bitmap", 0, 0, 374, 44, 1, "", "[BannerBitmap]", "ProgressBack", ""),
-        ("ProgressDialog", "ProgressCancel", "PushButton", 304, 243, 56, 17, 3, "", "Cancel", "ProgressBack", ""),
-        ("ProgressDialog", "ProgressText", "Text", 35, 65, 300, 25, 3, "", "Please wait while [ProductName] is [Text_done]. This may take several minutes.", "", ""),
-        ("ProgressDialog", "ProgressActionText", "Text", 70, 105, 265, 15, 3, "", "", "", ""),
-        ("ProgressDialog", "ProgressBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "ProgressNext", ""),
-        ("ProgressDialog", "ProgressBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
-        ("ProgressDialog", "ProgressNext", "PushButton", 236, 243, 56, 17, 1, "", "Next", "ProgressCancel", ""),
-        ("ProgressDialog", "ProgressBannerLine", "Line", 0, 44, 370, 0, 1, "", "", "", ""),
-        ("ProgressDialog", "ProgressProgressBar", "ProgressBar", 35, 125, 300, 10, 65537, "", "Progress done", "", ""),
-        ("ProgressDialog", "ProgressStatusLabel", "Text", 35, 105, 35, 10, 3, "", "Status:", "", ""),
-        ("ExitDialog", "ExitDescription", "Text", 135, 70, 220, 20, 196611, "", "Click the Finish button to exit the [Text_agent].", "", ""),
-        ("ExitDialog", "ExitTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}[ProductName] [Text_action] complete", "", ""),
-        ("ExitDialog", "ExitCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "ExitBack", ""),
-        //("ExitDialog", "ExitBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "ExitBack", ""),
-        ("ExitDialog", "ExitBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "ExitFinish", ""),
-        ("ExitDialog", "ExitBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
-        ("ExitDialog", "ExitFinish", "PushButton", 236, 243, 56, 17, 3, "", "Finish", "ExitCancel", ""),
-        ("FatalErrorDialog", "FatalTitle", "Text", 135, 20, 220, 60, 196611, "", "{\\TitleFont}[ProductName] [Text_agent] ended prematurely", "", ""),
-        ("FatalErrorDialog", "FatalCancel", "PushButton", 304, 243, 56, 17, 1, "", "Cancel", "FatalBack", ""),
-        //("FatalErrorDialog", "FatalBitmap", "Bitmap", 0, 0, 370, 234, 1, "", "[DialogBitmap]", "FatalBack", ""),
-        ("FatalErrorDialog", "FatalBack", "PushButton", 180, 243, 56, 17, 1, "", "Back", "FatalFinish", ""),
-        ("FatalErrorDialog", "FatalBottomLine", "Line", 0, 234, 370, 0, 1, "", "", "", ""),
-        ("FatalErrorDialog", "FatalFinish", "PushButton", 236, 243, 56, 17, 3, "", "Finish", "FatalCancel", ""),
-        ("FatalErrorDialog", "FatalDescription1", "Text", 135, 70, 220, 40, 196611, "", "[ProductName] [Text_action] ended because of an error. The program has not been installed. This installer can be run again at a later time.", "", ""),
-        ("FatalErrorDialog", "FatalDescription2", "Text", 135, 115, 220, 20, 196611, "", "Click the Finish button to exit the [Text_agent].", "", ""),
-    ];
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            msi::Value::Str(action.1.to_string()),
-            msi::Value::Str(action.2.to_string()),
-            msi::Value::Int(action.3),
-            msi::Value::Int(action.4),
-            msi::Value::Int(action.5),
-            msi::Value::Int(action.6),
-            msi::Value::Int(action.7),
-            if !action.8.is_empty() {
-                msi::Value::Str(action.8.to_string())
-            } else {
-                msi::Value::Null
-            },
-            if !action.9.is_empty() {
-                msi::Value::Str(action.9.to_string())
-            } else {
-                msi::Value::Null
-            },
-            if !action.10.is_empty() {
-                msi::Value::Str(action.10.to_string())
-            } else {
-                msi::Value::Null
-            },
-            if !action.11.is_empty() {
-                msi::Value::Str(action.11.to_string())
-            } else {
-                msi::Value::Null
-            },
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("Control").rows(rows))?;
-    Ok(())
-}
-
-fn create_control_event_table(
-    package: &mut Package,
-    _cabinets: &[CabinetInfo],
-) -> crate::Result<()> {
-    package.create_table(
-        "ControlEvent",
-        vec![
-            msi::Column::build("Dialog_").primary_key().id_string(72),
-            msi::Column::build("Control_").primary_key().id_string(50),
-            msi::Column::build("Event")
-                .primary_key()
-                .formatted_string(50),
-            msi::Column::build("Argument")
-                .primary_key()
-                .formatted_string(255),
-            msi::Column::build("Condition")
-                .primary_key()
-                .nullable()
-                .category(msi::Category::Condition)
-                .string(255),
-            msi::Column::build("Ordering")
-                .nullable()
-                .range(0, 0x7fffffff)
-                .int16(),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    #[rustfmt::skip]
-    let actions: [(&str, &str, &str, &str, &str, i32); 21] = [
-        ("WelcomeDialog", "WelcomeCancel", "SpawnDialog", "CancelDialog", "1", 0),
-        ("WelcomeDialog", "WelcomeInstall", "[Mode]", "Install", "1", 1),
-        ("WelcomeDialog", "WelcomeInstall", "[Text_action]", "installation", "1", 2),
-        ("WelcomeDialog", "WelcomeInstall", "[Text_agent]", "installer", "1", 3),
-        ("WelcomeDialog", "WelcomeInstall", "[Text_Doing]", "Installing", "1", 4),
-        ("WelcomeDialog", "WelcomeInstall", "[Text_done]", "installed", "1", 5),
-        ("WelcomeDialog", "WelcomeInstall", "EndDialog", "Return", "1", 6),
-        ("RemoveDialog", "RemoveCancel", "[Text_action]", "removal", "1", 7),
-        ("RemoveDialog", "RemoveCancel", "SpawnDialog", "CancelDialog", "1", 8),
-        ("RemoveDialog", "RemoveRemove", "[REMOVE]", "ALL", "1", 9),
-        ("RemoveDialog", "RemoveRemove", "[Mode]", "Remove", "1", 10),
-        ("RemoveDialog", "RemoveRemove", "[Text_action]", "removal", "1", 11),
-        ("RemoveDialog", "RemoveRemove", "[Text_agent]", "uninstaller", "1", 12),
-        ("RemoveDialog", "RemoveRemove", "[Text_Doing]", "Removing", "1", 13),
-        ("RemoveDialog", "RemoveRemove", "[Text_done]", "uninstalled", "1", 14),
-        ("RemoveDialog", "RemoveRemove", "EndDialog", "Return", "1", 15),
-        ("CancelDialog", "CancelNo", "EndDialog", "Return", "1", 16),
-        ("CancelDialog", "CancelYes", "EndDialog", "Exit", "1", 17),
-        ("ProgressDialog", "ProgressCancel", "SpawnDialog", "CancelDialog", "1", 18),
-        ("ExitDialog", "ExitFinish", "EndDialog", "Return", "1", 19),
-        ("FatalErrorDialog", "FatalFinish", "EndDialog", "Exit", "1", 20),
-    ];
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            msi::Value::Str(action.1.to_string()),
-            msi::Value::Str(action.2.to_string()),
-            msi::Value::Str(action.3.to_string()),
-            msi::Value::Str(action.4.to_string()),
-            msi::Value::Int(action.5),
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("ControlEvent").rows(rows))?;
-    Ok(())
-}
-
-fn create_event_mapping_table(
-    package: &mut Package,
-    _cabinets: &[CabinetInfo],
-) -> crate::Result<()> {
-    package.create_table(
-        "EventMapping",
-        vec![
-            msi::Column::build("Dialog_").primary_key().id_string(72),
-            msi::Column::build("Control_").primary_key().id_string(50),
-            msi::Column::build("Event").primary_key().id_string(50),
-            msi::Column::build("Attribute")
-                .category(msi::Category::Identifier)
-                .string(50),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    #[rustfmt::skip]
-    let actions: [(&str, &str, &str, &str); 2] = [
-        ("ProgressDialog", "ProgressActionText", "ActionText", "Text"),
-        ("ProgressDialog", "ProgressProgressBar", "SetProgress", "Progress"),
-    ];
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            msi::Value::Str(action.1.to_string()),
-            msi::Value::Str(action.2.to_string()),
-            msi::Value::Str(action.3.to_string()),
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("EventMapping").rows(rows))?;
-    Ok(())
-}
-
-fn create_text_style_table(package: &mut Package, _cabinets: &[CabinetInfo]) -> crate::Result<()> {
-    package.create_table(
-        "TextStyle",
-        vec![
-            msi::Column::build("TextStyle").primary_key().id_string(72),
-            msi::Column::build("FaceName")
-                .category(msi::Category::Text)
-                .string(32),
-            msi::Column::build("Size").range(0, 0x7fff).int16(),
-            msi::Column::build("Color")
-                .nullable()
-                .range(0, 0xffffff)
-                .int32(),
-            msi::Column::build("StyleBits")
-                .nullable()
-                .range(0, 15)
-                .int16(),
-        ],
-    )?;
-    let mut rows = Vec::new();
-    let actions: [(&str, &str, i32, i32, i32); 3] = [
-        ("DefaultFont", "Tahoma", 10, 0, 0),
-        ("BoldFont", "Tahoma", 10, 0, 1),
-        ("TitleFont", "Verdana", 14, 0, 1),
-    ];
-    for action in actions {
-        rows.push(vec![
-            msi::Value::Str(action.0.to_string()),
-            msi::Value::Str(action.1.to_string()),
-            msi::Value::Int(action.2),
-            msi::Value::Int(action.3),
-            msi::Value::Int(action.4),
-        ]);
-    }
-    package.insert_rows(msi::Insert::into("TextStyle").rows(rows))?;
-    Ok(())
 }
 
 fn create_app_icon<W: Write>(writer: &mut W, settings: &Settings) -> crate::Result<()> {
@@ -2079,7 +1802,9 @@ mod tests {
         let file_names = column(&mut package, "File", 2);
         for name in ["multibin.exe", "multibin-tool.exe", "multibin-helper.exe"] {
             assert!(
-                file_names.iter().any(|file| file == name),
+                file_names
+                    .iter()
+                    .any(|file| file.rsplit('|').next() == Some(name)),
                 "{name} missing from the File table: {file_names:?}"
             );
         }
@@ -2090,13 +1815,13 @@ mod tests {
             );
         }
 
-        // Both GUI executables get a Start Menu and a Desktop shortcut, and
+        // Like go-msi, both GUI executables get a Start Menu shortcut and
         // the installer appends the `.lnk` extension itself.
         let shortcut_names = column(&mut package, "Shortcut", 2);
         assert_eq!(
             shortcut_names.len(),
-            4,
-            "expected two shortcuts per GUI executable: {shortcut_names:?}"
+            2,
+            "expected one Start Menu shortcut per GUI executable: {shortcut_names:?}"
         );
         for name in &shortcut_names {
             assert!(
@@ -2108,27 +1833,21 @@ mod tests {
         assert_eq!(
             shortcut_dirs
                 .iter()
-                .filter(|dir| *dir == "ProgramMenuDir")
+                .filter(|dir| *dir == "ProgramMenuSubfolder")
                 .count(),
             2
         );
-        assert_eq!(
-            shortcut_dirs
-                .iter()
-                .filter(|dir| *dir == "DesktopFolder")
-                .count(),
-            2
-        );
+        assert!(!shortcut_dirs.iter().any(|dir| dir == "DesktopFolder"));
         let shortcut_targets = column(&mut package, "Shortcut", 4);
         assert!(
             shortcut_targets
                 .iter()
-                .any(|target| target == "[#multibin.exe]")
+                .any(|target| target == r"[INSTALLDIR]\multibin.exe")
         );
         assert!(
             shortcut_targets
                 .iter()
-                .any(|target| target == "[#multibin_tool.exe]")
+                .any(|target| target == r"[INSTALLDIR]\multibin-tool.exe")
         );
         // The non-GUI executable gets no shortcut of its own.
         assert!(
@@ -2139,14 +1858,16 @@ mod tests {
 
         // The Start Menu subfolder is created and removed again.
         let directories = column(&mut package, "Directory", 0);
-        for dir in ["ProgramMenuFolder", "DesktopFolder", "ProgramMenuDir"] {
+        for dir in ["ProgramMenuFolder", "ProgramMenuSubfolder"] {
             assert!(
                 directories.iter().any(|entry| entry == dir),
                 "{dir} missing from the Directory table"
             );
         }
-        let created = column(&mut package, "CreateFolder", 0);
-        assert!(created.iter().any(|entry| entry == "ProgramMenuDir"));
+        assert!(package.has_table("Registry"));
+        assert_eq!(column(&mut package, "Registry", 3).len(), 2);
+        let removed = column(&mut package, "RemoveFile", 3);
+        assert!(removed.iter().any(|entry| entry == "ProgramMenuSubfolder"));
 
         // The service is installed with the values from the manifest.
         assert!(package.has_table("ServiceInstall"));
@@ -2211,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_button_requests_complete_removal() {
+    fn maintenance_remove_requests_complete_removal() {
         let _guard = lock_bundle();
         let settings = fixture_settings("msi");
         let paths = bundle_project(&settings).unwrap();
@@ -2219,14 +1940,14 @@ mod tests {
         let events: Vec<_> = package
             .select_rows(msi::Select::table("ControlEvent"))
             .unwrap()
-            .filter(|row| cell(row, 0) == "RemoveDialog" && cell(row, 1) == "RemoveRemove")
+            .filter(|row| cell(row, 0) == "VerifyReadyDlg" && cell(row, 1) == "Remove")
             .collect();
 
         let remove = events
             .iter()
-            .find(|row| cell(row, 2) == "[REMOVE]")
+            .find(|row| cell(row, 2) == "Remove")
             .expect("Remove must set the REMOVE property");
-        assert_eq!(cell(remove, 3), "ALL");
+        assert_eq!(cell(remove, 3), "All");
         let end = events
             .iter()
             .find(|row| cell(row, 2) == "EndDialog")
@@ -2269,6 +1990,15 @@ mod tests {
         assert_eq!(msi_file_version("1.2.3"), "1.2.3.0");
         assert_eq!(msi_file_version("1.2.3.4-beta.1+build.5"), "1.2.3.4");
         assert_eq!(format_windows_version(0x0001_0002, 0x0003_0004), "1.2.3.4");
+        assert_eq!(short_long_filename("gui.exe", "gui.exe"), "gui.exe");
+        assert_eq!(
+            short_long_filename("mixed_rust.exe", "mixed_rust.exe"),
+            "MIXED_~1|mixed_rust.exe"
+        );
+        assert_eq!(
+            short_long_filename("Mixed App", "INSTALLDIR"),
+            "INSTAL~1|Mixed App"
+        );
 
         let directory = tempfile::tempdir().unwrap();
         let data_file = directory.path().join("settings.json");
@@ -2300,7 +2030,7 @@ mod tests {
     /// product (and its services) is gone before the new one installs, and a
     /// ProductCode that changes with the version.
     #[test]
-    fn major_upgrade_support() {
+    fn go_msi_major_upgrade_and_downgrade_support() {
         let _guard = lock_bundle();
         let settings = fixture_settings("msi");
         let paths = bundle_project(&settings).unwrap();
@@ -2321,43 +2051,42 @@ mod tests {
         // With no `upgrade_code` configured, the GUID is derived from the
         // bundle name and its authors - the identity that must not change
         // while the product line is alive.
-        let derived = Uuid::new_v5(&Uuid::from_bytes(UUID_NAMESPACE), b"MultiBinMultiBin");
+        let derived = Uuid::new_v5(&Uuid::from_bytes(UUID_NAMESPACE), b"multibinmultibin");
         assert_eq!(
             upgrade_code,
             format!("{{{derived}}}").to_uppercase(),
             "the UpgradeCode must be derived from the bundle identity"
         );
 
-        // The Upgrade table is what FindRelatedProducts matches on.
+        // go-msi has one row to reject same/newer versions and one to
+        // remove older versions during a major upgrade.
         assert!(package.has_table("Upgrade"), "Upgrade table missing");
         let upgrade_rows: Vec<_> = package
             .select_rows(msi::Select::table("Upgrade"))
             .unwrap()
             .collect();
-        assert_eq!(upgrade_rows.len(), 1, "expected exactly one Upgrade row");
-        let row = &upgrade_rows[0];
-        assert_eq!(
-            cell(row, 0),
-            upgrade_code,
-            "the Upgrade row must match the UpgradeCode property"
-        );
-        // Version bounds inclusive on both ends, covering every version.
-        assert_eq!(cell(row, 1), "0.0.0.0");
-        assert_eq!(cell(row, 2), "255.255.65535");
-        assert_eq!(int_cell(row, 4), 0x100 | 0x200);
-        // A null `Remove` removes the whole related product (REMOVE=ALL).
-        assert!(matches!(row[5], msi::Value::Null));
-        let action_property = cell(row, 6);
-        assert!(
-            !action_property.is_empty(),
-            "ActionProperty must name the property FindRelatedProducts fills"
-        );
+        assert_eq!(upgrade_rows.len(), 2, "expected go-msi's two Upgrade rows");
+        let newer = upgrade_rows
+            .iter()
+            .find(|row| cell(row, 6) == "NEWERVERSIONDETECTED")
+            .expect("downgrade detection row");
+        assert_eq!(cell(newer, 0), upgrade_code);
+        assert_eq!(cell(newer, 1), "0.1.0");
+        assert_eq!(int_cell(newer, 4), 0x100 | 0x2);
+        let older = upgrade_rows
+            .iter()
+            .find(|row| cell(row, 6) == "OLDERVERSIONBEINGUPGRADED")
+            .expect("major upgrade row");
+        assert_eq!(cell(older, 1), "0.0.0");
+        assert_eq!(cell(older, 2), "0.1.0");
+        assert_eq!(int_cell(older, 4), 0x100);
+        assert!(matches!(older[5], msi::Value::Null));
         let secure = property(&mut package, "SecureCustomProperties")
             .expect("SecureCustomProperties property missing");
-        assert!(
-            secure.split(';').any(|name| name == action_property),
-            "{action_property} missing from SecureCustomProperties: {secure}"
-        );
+        for action_property in [cell(newer, 6), cell(older, 6)] {
+            assert!(secure.split(';').any(|name| name == action_property));
+        }
+        assert!(package.has_table("LaunchCondition"));
 
         // The ProductCode is scoped to the version: rebuilding after a version
         // bump must yield a different ProductCode, otherwise the new MSI could
@@ -2377,7 +2106,7 @@ mod tests {
         // InstallValidate and InstallInitialize - i.e. before the new
         // version's services are stopped, installed and started.
         let execute = sequence(&mut package, "InstallExecuteSequence");
-        assert_eq!(execute["FindRelatedProducts"], 200);
+        assert_eq!(execute["FindRelatedProducts"], 25);
         let remove = execute["RemoveExistingProducts"];
         let validate = execute["InstallValidate"];
         let initialize = execute["InstallInitialize"];
@@ -2400,7 +2129,7 @@ mod tests {
         }
         assert_eq!(
             sequence(&mut package, "InstallUISequence")["FindRelatedProducts"],
-            200
+            25
         );
     }
 
@@ -2419,6 +2148,12 @@ mod tests {
             property(&mut package, "ALLUSERS"),
             None,
             "elevate = false must not set ALLUSERS"
+        );
+        assert!(
+            column(&mut package, "Directory", 0)
+                .iter()
+                .any(|directory| directory == "LocalAppDataFolder"),
+            "per-user files must not target Program Files"
         );
     }
 
@@ -2446,7 +2181,7 @@ mod tests {
             .select_rows(msi::Select::table("Upgrade"))
             .unwrap()
             .collect();
-        assert_eq!(rows.len(), 1, "expected exactly one Upgrade row");
+        assert_eq!(rows.len(), 2, "expected go-msi's two Upgrade rows");
         assert_eq!(
             cell(&rows[0], 0),
             configured,
@@ -2479,7 +2214,10 @@ mod tests {
                 &["Dialog_", "Control_", "Event", "Argument", "Condition"],
             ),
             ("EventMapping", &["Dialog_", "Control_", "Event"]),
-            ("CreateFolder", &["Directory_", "Component_"]),
+            (
+                "ControlCondition",
+                &["Dialog_", "Control_", "Action", "Condition"],
+            ),
         ];
         for (table, keys) in tables {
             for (_, name, type_bits) in columns.iter().filter(|(t, _, _)| t == table) {
@@ -2504,6 +2242,22 @@ mod tests {
                 0,
                 "Control.{name} must be localizable"
             );
+        }
+
+        let validation: Vec<_> = package
+            .select_rows(msi::Select::table("_Validation"))
+            .unwrap()
+            .collect();
+        for (table, column, category) in [
+            ("Upgrade", "UpgradeCode", "Guid"),
+            ("Component", "ComponentId", "Guid"),
+            ("Binary", "Data", "Binary"),
+        ] {
+            let row = validation
+                .iter()
+                .find(|row| cell(row, 0) == table && cell(row, 1) == column)
+                .unwrap_or_else(|| panic!("{table}.{column} validation is missing"));
+            assert_eq!(cell(row, 7), category, "{table}.{column} category");
         }
     }
 
@@ -2530,7 +2284,11 @@ mod tests {
             }
         }
 
-        assert_eq!(dialogs.len(), 6, "every dialog needs a tab-order cycle");
+        assert_eq!(
+            dialogs.len(),
+            19,
+            "every go-msi dialog with tab-order pointers needs a cycle"
+        );
         for (dialog, pointers) in dialogs {
             let start = pointers.keys().next().expect("dialog has no pointers");
             let mut current = start.clone();
@@ -2554,5 +2312,122 @@ mod tests {
                 "{dialog}: Control_Next pointers do not form one cycle"
             );
         }
+    }
+
+    #[test]
+    fn go_msi_ui_text_navigation_and_actions_match_reference() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings("msi");
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+
+        for (table, expected) in [
+            ("Dialog", 22),
+            ("Control", 214),
+            ("ControlEvent", 121),
+            ("ControlCondition", 63),
+            ("EventMapping", 5),
+        ] {
+            assert_eq!(
+                package
+                    .select_rows(msi::Select::table(table))
+                    .unwrap()
+                    .count(),
+                expected,
+                "unexpected {table} row count"
+            );
+        }
+        let controls: Vec<_> = package
+            .select_rows(msi::Select::table("Control"))
+            .unwrap()
+            .collect();
+        let welcome = controls
+            .iter()
+            .find(|row| cell(row, 0) == "WelcomeDlg" && cell(row, 1) == "Title")
+            .expect("go-msi welcome title");
+        assert_eq!(
+            cell(welcome, 9),
+            r"{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard"
+        );
+        let license = controls
+            .iter()
+            .find(|row| cell(row, 0) == "LicenseAgreementDlg_HK" && cell(row, 1) == "LicenseText")
+            .expect("go-msi license text");
+        assert!(cell(license, 9).starts_with("{\\rtf1\\ansi\r\n"));
+
+        let events: Vec<_> = package
+            .select_rows(msi::Select::table("ControlEvent"))
+            .unwrap()
+            .collect();
+        for (dialog, control, event, argument) in [
+            ("WelcomeDlg", "Next", "NewDialog", "LicenseAgreementDlg_HK"),
+            (
+                "LicenseAgreementDlg_HK",
+                "Next",
+                "NewDialog",
+                "InstallDirDlg",
+            ),
+            (
+                "InstallDirDlg",
+                "Next",
+                "SetTargetPath",
+                "[WIXUI_INSTALLDIR]",
+            ),
+            ("InstallDirDlg", "Next", "NewDialog", "VerifyReadyDlg"),
+            ("VerifyReadyDlg", "Remove", "Remove", "All"),
+            ("VerifyReadyDlg", "Repair", "Reinstall", "All"),
+        ] {
+            assert!(
+                events.iter().any(|row| {
+                    cell(row, 0) == dialog
+                        && cell(row, 1) == control
+                        && cell(row, 2) == event
+                        && cell(row, 3) == argument
+                }),
+                "missing {dialog}.{control}: {event} {argument}"
+            );
+        }
+        assert!(!package.has_table("CustomAction"));
+        assert!(
+            !column(&mut package, "Binary", 0)
+                .iter()
+                .any(|name| name == "CargoBundleUI")
+        );
+        assert!(
+            !controls
+                .iter()
+                .any(|row| { cell(row, 0) == "LicenseAgreementDlg_HK" && cell(row, 1) == "Print" })
+        );
+        assert!(!events.iter().any(|row| {
+            matches!(
+                cell(row, 3).as_str(),
+                "WixUIValidatePath" | "WixUIPrintEula" | "InvalidDirDlg"
+            )
+        }));
+        assert!(
+            !column(&mut package, "InstallExecuteSequence", 0)
+                .iter()
+                .any(|action| action == "WixBroadcastEnvironmentChange")
+        );
+        assert_eq!(
+            property(&mut package, "WIXUI_DONTVALIDATEPATH").as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn msi_filename_and_product_name_come_from_package_not_binary_display_name() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings_in("msi-package-name", "msi");
+        assert_eq!(settings.binary_name(), "gui.exe");
+        assert_eq!(settings.bundle_name(), "Bundle GUI Name");
+        let paths = bundle_project(&settings).unwrap();
+        assert_eq!(paths[0].file_name().unwrap(), "pkg-name.msi");
+        let mut package = msi::open(&paths[0]).unwrap();
+        assert_eq!(
+            property(&mut package, "ProductName").as_deref(),
+            Some("pkg-name")
+        );
+        assert!(!paths[0].to_string_lossy().contains("Bundle GUI Name"));
     }
 }

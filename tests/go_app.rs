@@ -1,5 +1,6 @@
 mod common;
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -15,6 +16,9 @@ fn go_binaries_are_built_run_and_bundled() {
     }
 
     let fixture = fixture_dir();
+    // Exercise the original issue from a clean target root: metadata loading
+    // must not leave a new Rust compiler probe behind for a Go-only bundle.
+    let _ = fs::remove_file(fixture.join("target/.rustc_info.json"));
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-bundle"))
         .args(["bundle", "--release", "--format", "deb"])
         .current_dir(&fixture)
@@ -41,6 +45,11 @@ fn go_binaries_are_built_run_and_bundled() {
         assert!(run.status.success(), "{binary:?} failed: {run:?}");
         assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
     }
+
+    assert!(
+        !fixture.join("target/.rustc_info.json").exists(),
+        "Go-only packaging must not create Cargo's probe metadata in the target root"
+    );
 
     let bundle_paths = common::parse_bundle_paths(&String::from_utf8_lossy(&output.stdout));
     assert_eq!(bundle_paths.len(), 1, "expected exactly one bundle path");

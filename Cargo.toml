@@ -51,6 +51,9 @@ p521 = "0.14"
 sha2 = "0.11"
 ar = "0.9.0"
 cab = "0.6.0"
+# Direct access to MSI compound-file streams for standards-compliant
+# validation metadata (the `msi` crate writes `GUID` instead of `Guid`).
+cfb = "0.16.0"
 cargo_metadata = "0.23.1"
 jiff = "1"
 clap = { version = "4.6.10", features = ["derive", "wrap_help", "cargo"] }

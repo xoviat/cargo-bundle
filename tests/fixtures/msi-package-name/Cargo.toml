@@ -1,0 +1,24 @@
+[package]
+name = "pkg-name"
+version = "0.1.0"
+edition = "2021"
+authors = ["Mars Galactic"]
+description = "Package Description"
+
+[workspace]
+
+[[bin]]
+name = "gui"
+path = "gui/main.go"
+
+[package.metadata.bundle]
+identifier = "com.example.test-bundle"
+bins = ["gui"]
+
+[package.metadata.bundle.bin.gui]
+gui = true
+name = "Bundle GUI Name"
+short_description = "Bundle GUI Short Description"
+
+[package.metadata.bundle.msi]
+upgrade_code = "683FACFA-A8B0-42E4-9879-AC5750D53048"
