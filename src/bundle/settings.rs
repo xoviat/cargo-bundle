@@ -669,6 +669,12 @@ struct BundleSettings {
     /// marks that binary.  Defaults to `true` for the main executable and
     /// `false` for the other executables in `bins`.
     gui: Option<bool>,
+    /// Whether a GUI executable also gets a shortcut on the desktop, next
+    /// to the Start Menu entry every GUI executable receives.  Only honoured
+    /// in a `[package.metadata.bundle.bin.<name>]` table, where it marks
+    /// that binary (the package table marks the main executable).  Defaults
+    /// to `false`: not every application wants a shortcut on the desktop.
+    desktop_shortcut: Option<bool>,
     /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
     /// The bundle is left unsigned when this is not configured.
     apple_signing_p12: Option<PathBuf>,
@@ -736,6 +742,8 @@ pub struct Executable {
     universal_input_paths: Vec<PathBuf>,
     /// Whether this executable gets its own application entry point.
     gui: bool,
+    /// Whether this executable also gets a shortcut on the desktop.
+    desktop_shortcut: bool,
     /// Application name from `[package.metadata.bundle.bin.<name>]`.
     display_name: Option<String>,
     /// Short description from `[package.metadata.bundle.bin.<name>]`.
@@ -788,6 +796,13 @@ impl Executable {
     /// Whether this executable gets its own application entry point.
     pub fn is_gui(&self) -> bool {
         self.gui
+    }
+
+    /// Whether a Desktop shortcut is created for this executable.  Only a
+    /// GUI executable has an entry point to put on the desktop, so a
+    /// non-GUI executable never gets one, however it is configured.
+    pub fn desktop_shortcut(&self) -> bool {
+        self.gui && self.desktop_shortcut
     }
 
     /// The application name shown for this executable, if configured.
@@ -1048,9 +1063,10 @@ impl Settings {
                     .as_ref()
                     .and_then(|bins| bins.get(&name))
             };
-            let (gui, display_name, description, category, icon) = if index == 0 {
+            let (gui, desktop_shortcut, display_name, description, category, icon) = if index == 0 {
                 (
                     bundle_settings.gui.unwrap_or(true),
+                    bundle_settings.desktop_shortcut.unwrap_or(false),
                     Some(
                         bundle_settings
                             .name
@@ -1070,6 +1086,9 @@ impl Settings {
             } else {
                 (
                     per_bin.and_then(|settings| settings.gui).unwrap_or(false),
+                    per_bin
+                        .and_then(|settings| settings.desktop_shortcut)
+                        .unwrap_or(false),
                     per_bin.and_then(|settings| settings.name.clone()),
                     per_bin.and_then(|settings| settings.short_description.clone()),
                     per_bin.and_then(|settings| settings.category),
@@ -1088,6 +1107,7 @@ impl Settings {
                 source_path,
                 universal_input_paths,
                 gui,
+                desktop_shortcut,
                 display_name,
                 description,
                 category,
@@ -2122,6 +2142,7 @@ mod tests {
 
             [bin.multibin-tool]
             gui = true
+            desktop_shortcut = true
             name = "MultiBin Tool"
             short_description = "The MultiBin tool"
         "#;
@@ -2136,10 +2157,13 @@ mod tests {
         );
         // The main executable is a GUI application unless it says otherwise.
         assert_eq!(bundle.gui, None);
+        // Desktop shortcuts are opt-in per executable, off by default.
+        assert_eq!(bundle.desktop_shortcut, None);
 
         let bins = bundle.bin.as_ref().unwrap();
         let tool = bins.get("multibin-tool").unwrap();
         assert_eq!(tool.gui, Some(true));
+        assert_eq!(tool.desktop_shortcut, Some(true));
         assert_eq!(tool.name.as_deref(), Some("MultiBin Tool"));
         assert_eq!(tool.short_description.as_deref(), Some("The MultiBin tool"));
         // Binaries without their own table are shipped without an entry point.

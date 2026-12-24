@@ -409,7 +409,7 @@ bins = ["acme", "acme-cli"]
 ```
 
 An executable becomes a GUI application — it gets its own entry point, that is its own
-`.desktop` file on Linux and its own Start Menu and Desktop shortcuts on Windows — by
+`.desktop` file on Linux and its own Start Menu shortcut on Windows — by
 setting `gui = true` in its `[package.metadata.bundle.bin.<name>]` table:
 
 ```toml
@@ -424,6 +424,17 @@ short_description = "The Acme application"
 ```
 
 The main executable is a GUI application unless its own table says `gui = false`.
+
+A shortcut on the desktop is opt-in per executable: set `desktop_shortcut = true` in the
+same table to get one next to the Start Menu entry.  It defaults to `false` — not
+everyone wants a desktop shortcut — and only the `msi` and `wxsmsi` formats create
+one (`cargo bundle` warns when it is set for another format):
+
+```toml
+[package.metadata.bundle.bin.acme]
+gui = true
+desktop_shortcut = true   # per executable, defaults to false
+```
 
 Formats with exactly one entry point — `osx`, `dmg`, `appimage`, `exe`, `ios`, `ipa` and
 `apk` — cannot carry more than one GUI application.  `cargo bundle` **fails with an

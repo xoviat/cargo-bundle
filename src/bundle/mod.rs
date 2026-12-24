@@ -87,6 +87,19 @@ fn validate_bundle_inputs(settings: &Settings, package_types: &[PackageType]) ->
              section for this bundle",
         )?;
     }
+    if settings
+        .executables()
+        .iter()
+        .any(|executable| executable.desktop_shortcut())
+        && !package_types.iter().any(|package_type| {
+            matches!(package_type, PackageType::WindowsMsi | PackageType::WxsMsi)
+        })
+    {
+        common::print_warning(
+            "Desktop shortcuts are only created by the `msi` and `wxsmsi` formats; ignoring \
+             `desktop_shortcut` for this bundle",
+        )?;
+    }
     Ok(())
 }
 

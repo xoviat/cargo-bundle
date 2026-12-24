@@ -129,6 +129,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         &mut package,
         &directories,
         (!gui_executables.is_empty()).then(|| start_menu_folder_name(settings)),
+        !bindings.desktop_shortcuts.is_empty(),
         settings,
     )
     .with_context(|| "Failed to generate Directory table")?;
@@ -792,6 +793,9 @@ struct ComponentBindings {
     executables: HashMap<String, String>,
     // Registry-keyed components that own go-msi-style Start Menu shortcuts.
     shortcuts: HashMap<String, String>,
+    // Registry-keyed components that own a Desktop shortcut, one per
+    // executable that asks for one.
+    desktop_shortcuts: HashMap<String, String>,
 }
 
 fn collect_component_bindings(
@@ -804,6 +808,7 @@ fn collect_component_bindings(
         extras: Vec::new(),
         executables: HashMap::new(),
         shortcuts: HashMap::new(),
+        desktop_shortcuts: HashMap::new(),
     };
     let mut service_hosts = Vec::<String>::new();
     if let Some(services) = settings.services() {
@@ -831,6 +836,23 @@ fn collect_component_bindings(
                 key_path: registry_key,
             });
             bindings.shortcuts.insert(file_name.to_string(), component);
+            // A Desktop shortcut needs a component of its own: a component
+            // has exactly one key path, so the shortcut on the desktop
+            // cannot share the Start Menu component's registry value.
+            if executable.desktop_shortcut() {
+                // The Desktop component's registry value reuses the
+                // executable's Start Menu index, which is also the index
+                // the `Registry` table numbers its rows by.
+                let component = format!("ApplicationDesktopShortcut{shortcut_index}");
+                bindings.extras.push(ExtraComponentInfo {
+                    key: component.clone(),
+                    directory_key: DESKTOP_DIR.to_string(),
+                    key_path: format!("ShortcutRegistry{shortcut_index}_desktop"),
+                });
+                bindings
+                    .desktop_shortcuts
+                    .insert(file_name.to_string(), component);
+            }
         }
     }
     for (index, (key, service)) in settings.services().into_iter().flatten().enumerate() {
@@ -997,13 +1019,19 @@ fn generate_resource_cabinets(
 // The name of the directory that holds this product's Start Menu shortcuts.
 const PROGRAM_MENU_DIR: &str = "ProgramMenuSubfolder";
 
+// The standard directory that holds the Desktop shortcuts of the executables
+// that ask for one.
+const DESKTOP_DIR: &str = "DesktopFolder";
+
 // Creates and populates the `Directory` database table for the package.
 // `start_menu_folder` is the name of the Start Menu subfolder that holds the
-// product's shortcuts, or `None` when the package creates no shortcuts.
+// product's shortcuts, or `None` when the package creates no shortcuts;
+// `desktop_shortcuts` is whether any executable gets a Desktop shortcut.
 fn create_directory_table(
     package: &mut Package,
     directories: &[DirectoryInfo],
     start_menu_folder: Option<String>,
+    desktop_shortcuts: bool,
     settings: &Settings,
 ) -> crate::Result<()> {
     package.create_table(
@@ -1052,6 +1080,16 @@ fn create_directory_table(
                 msi::Value::from("ProgramMenuFolder"),
                 msi::Value::Str(short_long_filename(&folder, PROGRAM_MENU_DIR)),
             ]);
+    }
+    if desktop_shortcuts {
+        // The standard Desktop directory itself: the shortcuts are created
+        // directly on the desktop, so no per-product subfolder is needed
+        // and there is nothing to clean up beyond the shortcuts themselves.
+        insert = insert.row(vec![
+            msi::Value::from(DESKTOP_DIR),
+            msi::Value::from("TARGETDIR"),
+            msi::Value::from("."),
+        ]);
     }
     package.insert_rows(insert.rows(rows))?;
     Ok(())
@@ -1509,32 +1547,48 @@ fn create_shortcut_table(
             .description()
             .filter(|description| !description.is_empty());
         let has_configured_icon = settings.icon_files().next().is_some();
-        rows.push(vec![
-            msi::Value::Str(format!("ApplicationShortcut{index}")),
-            msi::Value::Str(PROGRAM_MENU_DIR.to_string()),
-            msi::Value::Str(name.clone()),
-            msi::Value::Str(component.clone()),
-            msi::Value::Str(target),
-            msi::Value::Null, // Arguments
-            optional_string(description),
-            msi::Value::Null, // Hotkey
-            if has_configured_icon {
-                msi::Value::Str(icon_name.clone())
-            } else {
-                msi::Value::Null
-            },
-            if has_configured_icon {
-                msi::Value::Int(0)
-            } else {
-                msi::Value::Null
-            },
-            msi::Value::Null,                          // ShowCmd
-            msi::Value::Str("INSTALLDIR".to_string()), // WkDir
-            msi::Value::Null,                          // DisplayResourceDLL
-            msi::Value::Null,                          // DisplayResourceId
-            msi::Value::Null,                          // DescriptionResourceDLL
-            msi::Value::Null,                          // DescriptionResourceId
-        ]);
+        // One row per location: every GUI executable is on the Start Menu,
+        // and the ones that ask for it are also on the desktop.
+        let shortcut_row = |directory: &str, component: &str, shortcut_id: String| {
+            vec![
+                msi::Value::Str(shortcut_id),
+                msi::Value::Str(directory.to_string()),
+                msi::Value::Str(name.clone()),
+                msi::Value::Str(component.to_string()),
+                msi::Value::Str(target.clone()),
+                msi::Value::Null, // Arguments
+                optional_string(description),
+                msi::Value::Null, // Hotkey
+                if has_configured_icon {
+                    msi::Value::Str(icon_name.clone())
+                } else {
+                    msi::Value::Null
+                },
+                if has_configured_icon {
+                    msi::Value::Int(0)
+                } else {
+                    msi::Value::Null
+                },
+                msi::Value::Null,                          // ShowCmd
+                msi::Value::Str("INSTALLDIR".to_string()), // WkDir
+                msi::Value::Null,                          // DisplayResourceDLL
+                msi::Value::Null,                          // DisplayResourceId
+                msi::Value::Null,                          // DescriptionResourceDLL
+                msi::Value::Null,                          // DescriptionResourceId
+            ]
+        };
+        rows.push(shortcut_row(
+            PROGRAM_MENU_DIR,
+            &component,
+            format!("ApplicationShortcut{index}"),
+        ));
+        if let Some(desktop_component) = bindings.desktop_shortcuts.get(executable.file_name()) {
+            rows.push(shortcut_row(
+                DESKTOP_DIR,
+                desktop_component,
+                format!("DesktopShortcut{index}"),
+            ));
+        }
     }
     package.insert_rows(msi::Insert::into("Shortcut").rows(rows))?;
     Ok(())
@@ -1586,6 +1640,19 @@ fn create_registry_table(
             msi::Value::from("#1"),
             msi::Value::Str(component.clone()),
         ]);
+        // The Desktop shortcut's component carries its own registry value:
+        // a component has one key path, so it cannot share the Start Menu
+        // component's.
+        if let Some(desktop_component) = bindings.desktop_shortcuts.get(executable.file_name()) {
+            rows.push(vec![
+                msi::Value::Str(format!("ShortcutRegistry{index}_desktop")),
+                msi::Value::Int(1), // HKCU
+                msi::Value::Str(key.clone()),
+                msi::Value::Str(format!("installed{index}_desktop")),
+                msi::Value::from("#1"),
+                msi::Value::Str(desktop_component.clone()),
+            ]);
+        }
     }
     package.insert_rows(msi::Insert::into("Registry").rows(rows))?;
     Ok(())
@@ -1927,6 +1994,104 @@ mod tests {
             assert!(
                 actions.iter().any(|entry| entry == action),
                 "{action} missing from the InstallExecuteSequence table"
+            );
+        }
+    }
+
+    /// `desktop_shortcut` is specified per bin: the executables whose table
+    /// asks for one are installed on the desktop in addition to the Start
+    /// Menu, and the ones that do not are not.
+    #[test]
+    fn msi_creates_desktop_shortcuts_for_the_bins_that_ask() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings_in("desktop-shortcut", "msi");
+        // The main executable takes the flag from the package table, the
+        // tool from its own `[bin]` table, the CLI from neither.
+        assert!(settings.executables()[0].desktop_shortcut());
+        assert!(settings.executables()[1].desktop_shortcut());
+        assert!(!settings.executables()[2].desktop_shortcut());
+        let paths = bundle_project(&settings).unwrap();
+        let msi_path = paths.first().expect("expected an MSI bundle");
+        let mut package = msi::open(msi_path).unwrap();
+
+        // The standard Desktop directory holds the shortcuts directly.
+        let directories = column(&mut package, "Directory", 0);
+        assert!(
+            directories
+                .iter()
+                .any(|directory| directory == "DesktopFolder"),
+            "DesktopFolder missing from the Directory table: {directories:?}"
+        );
+
+        // Start Menu for both GUI executables, Desktop for the two that ask
+        // for one; the CLI executable gets no shortcut at all.
+        let shortcut_dirs = column(&mut package, "Shortcut", 1);
+        assert_eq!(
+            shortcut_dirs
+                .iter()
+                .filter(|directory| *directory == "ProgramMenuSubfolder")
+                .count(),
+            2,
+            "{shortcut_dirs:?}"
+        );
+        assert_eq!(
+            shortcut_dirs
+                .iter()
+                .filter(|directory| *directory == "DesktopFolder")
+                .count(),
+            2,
+            "{shortcut_dirs:?}"
+        );
+        let shortcut_targets = column(&mut package, "Shortcut", 4);
+        for target in [
+            r"[INSTALLDIR]\deskshortcut.exe",
+            r"[INSTALLDIR]\deskshortcut-tool.exe",
+        ] {
+            assert_eq!(
+                shortcut_targets
+                    .iter()
+                    .filter(|candidate| candidate.as_str() == target)
+                    .count(),
+                2,
+                "one Start Menu and one Desktop shortcut for {target}: {shortcut_targets:?}"
+            );
+        }
+        assert!(
+            !shortcut_targets.iter().any(|target| target.contains("cli")),
+            "the CLI executable must not get a shortcut: {shortcut_targets:?}"
+        );
+
+        // Each Desktop shortcut lives in a component of its own - a
+        // component has exactly one key path - whose key path is its own
+        // row of the `Registry` table.
+        let components = column(&mut package, "Component", 0);
+        let component_dirs = column(&mut package, "Component", 2);
+        let key_paths = column(&mut package, "Component", 5);
+        let registry = column(&mut package, "Registry", 0);
+        for index in 0..2 {
+            let component = format!("ApplicationDesktopShortcut{index}");
+            let position = components
+                .iter()
+                .position(|entry| entry == &component)
+                .unwrap_or_else(|| panic!("{component} missing from the Component table"));
+            assert_eq!(component_dirs[position], "DesktopFolder");
+            let key_path = format!("ShortcutRegistry{index}_desktop");
+            assert_eq!(key_paths[position], key_path);
+            assert!(
+                registry.iter().any(|entry| entry == &key_path),
+                "{key_path} missing from the Registry table: {registry:?}"
+            );
+        }
+        // Two Start Menu registry values and two Desktop ones.
+        assert_eq!(registry.len(), 4, "{registry:?}");
+
+        // The Desktop components are installed with the main feature.
+        let features = column(&mut package, "FeatureComponents", 1);
+        for index in 0..2 {
+            let component = format!("ApplicationDesktopShortcut{index}");
+            assert!(
+                features.contains(&component),
+                "{component} is not installed"
             );
         }
     }

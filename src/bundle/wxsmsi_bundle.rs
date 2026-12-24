@@ -106,10 +106,12 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
     let mut installfolder_components = Vec::new();
     let mut component_refs = Vec::new();
     let mut start_menu_components = Vec::new();
+    let mut desktop_components = Vec::new();
     let main_icon_id = "main_ico_id";
 
-    // A component per executable, plus Start Menu and Desktop shortcuts for
-    // every GUI executable so that each of them gets its own entry point.
+    // A component per executable, plus a Start Menu shortcut for every GUI
+    // executable so that each of them gets its own entry point, and a
+    // Desktop shortcut for the executables whose table asks for one.
     for (index, executable) in settings.executables().iter().enumerate() {
         let file_id = sanitize_identifier(executable.file_name(), '_', false);
         let component_id = if index == 0 {
@@ -168,6 +170,34 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         component_refs.push(ComponentRef {
             id: format!("{file_id}_StartMenuComponent"),
         });
+        if executable.desktop_shortcut() {
+            // A component of its own: the Desktop shortcut cannot share the
+            // Start Menu component's registry key path.
+            desktop_components.push(Component {
+                id: Some(format!("{file_id}_DesktopComponent")),
+                guid: Some("*".to_string()),
+                registry_value: Some(RegistryValue {
+                    root: "HKCU".to_string(),
+                    key: registry_key.clone(),
+                    name: "installed_desktop".to_string(),
+                    value_type: "integer".to_string(),
+                    value: "1".to_string(),
+                    key_path: "yes".to_string(),
+                }),
+                shortcut: Some(Shortcut {
+                    id: format!("{file_id}_DesktopShortcut"),
+                    name: display_name.clone(),
+                    description: description.clone(),
+                    target: target.clone(),
+                    icon: main_icon_id.to_string(),
+                    working_directory: "INSTALLDIR".to_string(),
+                }),
+                ..Component::default()
+            });
+            component_refs.push(ComponentRef {
+                id: format!("{file_id}_DesktopComponent"),
+            });
+        }
     }
 
     let bin_dir = settings
@@ -348,55 +378,75 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         },
         fragments: vec![
             Fragment {
-                standard_directories: Some(vec![
-                    StandardDirectory {
-                        id: program_files_folder.to_string(),
-                        directory: Some(Directory {
-                            id: "INSTALLDIR".to_string(),
-                            name: product_name.to_string(),
-                            directories: root_directories,
-                            components: installfolder_components,
-                        }),
-                        components: vec![],
-                    },
-                    StandardDirectory {
-                        id: "ProgramMenuFolder".to_string(),
-                        directory: Some(Directory {
-                            id: "ApplicationProgramsFolder".to_string(),
-                            name: product_name.to_string(),
-                            components: {
-                                let mut components = vec![Component {
-                                    id: Some("RegistryComponent".to_string()),
-                                    guid: Some(program_menu_folder_guid.to_string()),
-                                    registry_value: Some(RegistryValue {
-                                        root: "HKCU".to_string(),
-                                        key: format!("Software\\{}\\{product_name}", manufacturer,),
-                                        name: "installed".to_string(),
-                                        value_type: "integer".to_string(),
-                                        value: "1".to_string(),
-                                        key_path: "yes".to_string(),
-                                    }),
-                                    remove_folder: Some(RemoveFolder {
-                                        id: "RemoveAppProgramsFolder".to_string(),
-                                        directory: "ApplicationProgramsFolder".to_string(),
-                                        on: "uninstall".to_string(),
-                                    }),
-                                    remove_file: Some(RemoveFile {
-                                        id: "RemoveAppPrograms".to_string(),
-                                        directory: "ApplicationProgramsFolder".to_string(),
-                                        name: "*.*".to_string(),
-                                        on: "uninstall".to_string(),
-                                    }),
-                                    ..Component::default()
-                                }];
-                                components.extend(start_menu_components);
-                                components
-                            },
-                            directories: vec![],
-                        }),
-                        components: vec![],
-                    },
-                ]),
+                standard_directories: Some({
+                    let mut directories = vec![
+                        StandardDirectory {
+                            id: program_files_folder.to_string(),
+                            directory: Some(Directory {
+                                id: "INSTALLDIR".to_string(),
+                                name: product_name.to_string(),
+                                directories: root_directories,
+                                components: installfolder_components,
+                            }),
+                            components: vec![],
+                        },
+                        StandardDirectory {
+                            id: "ProgramMenuFolder".to_string(),
+                            directory: Some(Directory {
+                                id: "ApplicationProgramsFolder".to_string(),
+                                name: product_name.to_string(),
+                                components: {
+                                    let mut components = vec![Component {
+                                        id: Some("RegistryComponent".to_string()),
+                                        guid: Some(program_menu_folder_guid.to_string()),
+                                        registry_value: Some(RegistryValue {
+                                            root: "HKCU".to_string(),
+                                            key: format!(
+                                                "Software\\{}\\{product_name}",
+                                                manufacturer,
+                                            ),
+                                            name: "installed".to_string(),
+                                            value_type: "integer".to_string(),
+                                            value: "1".to_string(),
+                                            key_path: "yes".to_string(),
+                                        }),
+                                        remove_folder: Some(RemoveFolder {
+                                            id: "RemoveAppProgramsFolder".to_string(),
+                                            directory: "ApplicationProgramsFolder".to_string(),
+                                            on: "uninstall".to_string(),
+                                        }),
+                                        remove_file: Some(RemoveFile {
+                                            id: "RemoveAppPrograms".to_string(),
+                                            directory: "ApplicationProgramsFolder".to_string(),
+                                            name: "*.*".to_string(),
+                                            on: "uninstall".to_string(),
+                                        }),
+                                        ..Component::default()
+                                    }];
+                                    components.extend(start_menu_components);
+                                    components
+                                },
+                                directories: vec![],
+                            }),
+                            components: vec![],
+                        },
+                    ];
+                    if !desktop_components.is_empty() {
+                        // The Desktop itself, holding the shortcut of every
+                        // executable whose table asked for one.
+                        directories.push(StandardDirectory {
+                            id: "DesktopFolder".to_string(),
+                            directory: Some(Directory {
+                                id: "ApplicationDesktopFolder".to_string(),
+                                name: product_name.to_string(),
+                                components: desktop_components,
+                                directories: vec![],
+                            }),
+                            components: vec![],
+                        });
+                    }
+                    directories
+                }),
                 component_group: None,
             },
             Fragment {
@@ -1246,6 +1296,49 @@ mod tests {
         // go-msi's exit dialog has no application-launch custom action.
         assert!(!xml.contains("LaunchApplication"), "{xml}");
         assert!(!xml.contains("WIXUI_EXITDIALOGOPTIONALCHECKBOX"), "{xml}");
+    }
+
+    /// `desktop_shortcut` is specified per bin: the executables that ask
+    /// for one get a shortcut in a `DesktopFolder` fragment next to their
+    /// Start Menu entry, and the others do not.
+    #[test]
+    fn wix_document_places_desktop_shortcuts_on_the_desktop() {
+        let settings = fixture_settings_in("desktop-shortcut");
+        let wxs_path = settings
+            .project_out_directory()
+            .join("bundle/wxsmsi/deskshortcut.wxs");
+        std::fs::create_dir_all(wxs_path.parent().unwrap()).unwrap();
+        generate_wxs_file(&wxs_path, &settings).unwrap();
+        let xml = std::fs::read_to_string(&wxs_path).unwrap();
+
+        assert!(
+            xml.contains(r#"Id="DesktopFolder""#),
+            "the standard Desktop directory is missing:\n{xml}"
+        );
+        assert!(xml.contains(r#"Id="ApplicationDesktopFolder""#), "{xml}");
+        // One Desktop shortcut per executable that asked for one, each on a
+        // component of its own under the Desktop directory.
+        for id in [
+            "deskshortcut_exe_DesktopShortcut",
+            "deskshortcut_tool_exe_DesktopShortcut",
+        ] {
+            assert!(xml.contains(id), "{id} missing from:\n{xml}");
+        }
+        assert!(
+            !xml.contains("deskshortcut_cli_exe_DesktopShortcut"),
+            "an executable without `desktop_shortcut` must not get one:\n{xml}"
+        );
+        // The Start Menu entries are still there, and the non-GUI
+        // executable still has no shortcut of any kind.
+        assert!(xml.contains("deskshortcut_exe_StartMenuShortcut"), "{xml}");
+        assert!(!xml.contains("deskshortcut_cli_StartMenuShortcut"), "{xml}");
+        // Every Desktop component is referenced by the product feature.
+        for id in [
+            r#"<ComponentRef Id="deskshortcut_exe_DesktopComponent""#,
+            r#"<ComponentRef Id="deskshortcut_tool_exe_DesktopComponent""#,
+        ] {
+            assert!(xml.contains(id), "{id} missing from:\n{xml}");
+        }
     }
 
     /// `[package.metadata.bundle.msi] upgrade_code` pins the `UpgradeCode`
