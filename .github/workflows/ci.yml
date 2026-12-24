@@ -8,7 +8,9 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-13
+          # `macos-13` was retired on 2025-12-04; `macos-15-intel` is the
+          # supported x86_64 image (available until August 2027).
+          - macos-15-intel
           - windows-latest
     runs-on: ${{ matrix.os }}
     name: Test
