@@ -1,6 +1,6 @@
 mod bundle;
 
-use crate::bundle::{BuildArtifact, PackageType, Settings, bundle_project};
+use crate::bundle::{ExecutableKind, PackageType, Settings, bundle_project};
 use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use std::env;
@@ -34,12 +34,13 @@ fn about_info() -> String {
 #[derive(clap::Parser, Clone)]
 #[command(version = version_0!(), author = clap::crate_authors!(", "), bin_name = "cargo bundle", about = about_info())]
 pub struct Cli {
-    /// Bundle the specified binary. May be repeated: the first entry is the
-    /// main executable, the remaining ones are shipped alongside it.
+    /// Bundle the specified binary.  May be repeated: every named binary
+    /// target is shipped, as a set, with no entry in the set taking
+    /// priority over another.
     #[arg(short, long, value_name = "NAME")]
     pub bin: Vec<String>,
 
-    /// Bundle the specified example
+    /// Bundle the specified example target (conflicts with --bin)
     #[arg(short, long, value_name = "NAME", conflicts_with = "bin")]
     pub example: Option<String>,
 
@@ -110,7 +111,10 @@ fn build_project_if_unbuilt(settings: &Settings) -> crate::Result<()> {
     Ok(())
 }
 
-/// Runs a single `cargo build`, optionally for an explicit target triple.
+/// Runs a single `cargo build` with one `--bin`/`--example` flag per
+/// selected Rust executable, so packaging can never fail on a binary cargo
+/// did not produce and no target is built because of its position in a
+/// list.
 fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> {
     let mut cargo =
         process::Command::new(env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")));
@@ -121,38 +125,21 @@ fn build_target(settings: &Settings, triple: Option<&str>) -> crate::Result<()> 
     if let Some(features) = settings.features() {
         cargo.arg(format!("--features={features}"));
     }
-    match settings.build_artifact() {
-        // Build every executable the bundle will ship, so packaging can never
-        // fail on a binary cargo did not produce.
-        BuildArtifact::Main => {
-            for executable in settings
-                .executables()
-                .iter()
-                .filter(|executable| !executable.is_go_target())
-            {
-                cargo.arg(format!("--bin={}", executable.name()));
-            }
+    let mut rust_targets = 0;
+    for executable in settings.executables() {
+        if executable.is_go_target() {
+            continue;
         }
-        BuildArtifact::Bin(name) => {
-            if settings
-                .executables()
-                .first()
-                .is_some_and(|executable| !executable.is_go_target())
-            {
-                cargo.arg(format!("--bin={name}"));
-            }
-            add_bin_args_for_shipped_executables(&mut cargo, settings);
-        }
-        BuildArtifact::Example(name) => {
-            if settings
-                .executables()
-                .first()
-                .is_some_and(|executable| !executable.is_go_target())
-            {
-                cargo.arg(format!("--example={name}"));
-            }
-            add_bin_args_for_shipped_executables(&mut cargo, settings);
-        }
+        rust_targets += 1;
+        let flag = match executable.kind() {
+            ExecutableKind::Bin => "--bin",
+            ExecutableKind::Example => "--example",
+        };
+        cargo.arg(format!("{flag}={}", executable.name()));
+    }
+    if rust_targets == 0 {
+        // Every selected executable is built by `go build`.
+        return Ok(());
     }
     match settings.build_profile() {
         "dev" => {}
@@ -316,29 +303,10 @@ fn go_target_environment(triple: &str) -> crate::Result<(&'static str, &'static 
     Ok((goos, goarch))
 }
 
-/// Adds `--bin` arguments for the shipped executables that cargo would not
-/// build anyway.  An unrestricted `cargo build` already compiles every
-/// `[[bin]]` target, so no arguments are needed for the main executable
-/// selection in that case.
-fn add_bin_args_for_shipped_executables(cargo: &mut process::Command, settings: &Settings) {
-    for executable in settings
-        .executables()
-        .iter()
-        .skip(1)
-        .filter(|executable| !executable.is_go_target())
-    {
-        cargo.arg(format!("--bin={}", executable.name()));
-    }
-}
-
 /// Merges the per-target binaries into one universal binary with `lipo`,
-/// for the main executable and for every additional binary.
+/// once per selected executable.
 fn combine_universal_binary(settings: &Settings) -> crate::Result<()> {
-    combine_artifact(
-        settings.universal_input_binary_paths(),
-        settings.binary_path(),
-    )?;
-    for executable in settings.executables().iter().skip(1) {
+    for executable in settings.executables() {
         combine_artifact(executable.universal_input_paths(), executable.path())?;
     }
     Ok(())

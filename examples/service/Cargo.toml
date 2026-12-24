@@ -25,9 +25,13 @@ A minimal Windows service used to verify cargo-bundle's MSI service tables
 must stop it before replacing files and start it again afterwards.
 """
 
-# A service hosted by the main executable.  This becomes a ServiceInstall /
-# ServiceControl row in the generated MSI, so installing (and upgrading) the
-# package must stop and start a real service.
+# A service host is an ordinary non-GUI executable: service registration is
+# configured separately and is never inferred from `gui`.
+[package.metadata.bundle.executables.service-example]
+
+# This becomes a ServiceInstall / ServiceControl row in the generated MSI,
+# so installing (and upgrading) the package must stop and start a real
+# service.  `binary` names the executable that hosts it.
 [package.metadata.bundle.services.example]
 name = "CargoBundleExampleService"
 display_name = "Cargo Bundle Example Service"

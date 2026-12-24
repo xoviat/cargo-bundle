@@ -2,7 +2,7 @@
 name = "deskshortcut"
 version = "0.1.0"
 edition = "2021"
-description = "Fixture package with per-bin Desktop shortcuts"
+description = "Fixture package with per-executable Desktop shortcuts"
 
 # Detach from the repository's workspace so `cargo metadata` can run on this
 # manifest on its own.
@@ -23,17 +23,21 @@ path = "src/bin/cli.rs"
 [package.metadata.bundle]
 identifier = "com.example.deskshortcut"
 name = "Desk Shortcut"
-short_description = "A fixture with a per-bin Desktop shortcut"
-bins = ["deskshortcut", "deskshortcut-tool", "deskshortcut-cli"]
+short_description = "A fixture with a per-executable Desktop shortcut"
 
-# The main executable also gets a shortcut on the desktop.
+# Two GUI applications that each ask for a shortcut on the desktop.
+# `desktop_shortcut` is opt-in per executable and requires `gui = true`.
+[package.metadata.bundle.executables.deskshortcut]
+gui = true
 desktop_shortcut = true
+name = "Desk Shortcut"
+short_description = "The Desk Shortcut application"
 
-# `deskshortcut-tool` is a GUI application that asks for a Desktop shortcut
-# of its own, while `deskshortcut-cli` gets neither an entry point nor a
-# Desktop shortcut: `desktop_shortcut` is specified per bin.
-[package.metadata.bundle.bin.deskshortcut-tool]
+[package.metadata.bundle.executables.deskshortcut-tool]
 gui = true
 desktop_shortcut = true
 name = "Desk Shortcut Tool"
 short_description = "The Desk Shortcut tool"
+
+# A non-GUI executable: no launcher and no Desktop shortcut.
+[package.metadata.bundle.executables.deskshortcut-cli]

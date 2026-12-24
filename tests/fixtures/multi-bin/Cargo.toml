@@ -24,15 +24,41 @@ path = "src/bin/helper.rs"
 identifier = "com.example.multibin"
 name = "MultiBin"
 short_description = "A fixture with several executables"
-bins = ["multibin", "multibin-tool", "multibin-helper"]
 
-# `multibin` (the main executable) is a GUI application by default.
-[package.metadata.bundle.bin.multibin-tool]
+# Every executable is declared explicitly; none of them is primary.  The
+# first two are GUI applications with launchers of their own, while
+# `multibin-helper` ships as a plain non-GUI executable.
+[package.metadata.bundle.executables.multibin]
+gui = true
+name = "MultiBin"
+short_description = "The MultiBin application"
+icon = ["icons/multibin.svg"]
+
+# Each GUI executable carries its own complete launcher settings.
+[package.metadata.bundle.executables.multibin.linux]
+exec_args = "%F"
+mime_types = ["application/x-multibin"]
+startup_wm_class = "multibin"
+
+[package.metadata.bundle.executables.multibin.linux.desktop_actions.open]
+Name = "Open"
+Exec = "multibin --open"
+
+[package.metadata.bundle.executables.multibin.linux.localizations.fr]
+Name = "MultiBin français"
+
+[package.metadata.bundle.executables.multibin-tool]
 gui = true
 name = "MultiBin Tool"
 short_description = "The MultiBin tool"
+icon = ["icons/multibin-tool.svg"]
 
-# `multibin-helper` ships without an entry point of its own.
+[package.metadata.bundle.executables.multibin-tool.linux]
+use_terminal = true
+mime_types = ["application/x-multibin-tool"]
+
+# An empty table is valid: it ships a non-GUI executable with defaults.
+[package.metadata.bundle.executables.multibin-helper]
 
 # A service hosted by a non-GUI executable: this exercises the component
 # binding as well as the service tables in both Windows formats.
@@ -44,7 +70,6 @@ binary = "multibin-helper"
 start = "auto"
 arguments = "--service"
 dependencies = ["RpcSs", "+LoadOrderGroup"]
-
 # Linux (systemd) settings: the same service definition also becomes a unit
 # in the `deb` package.
 restart = "on-failure"

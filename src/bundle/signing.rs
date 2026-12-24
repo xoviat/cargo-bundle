@@ -72,7 +72,7 @@ pub(super) fn embed_apple_provisioning_profile(
     settings: &Settings,
     destination: &Path,
 ) -> crate::Result<()> {
-    let Some(profile) = settings.apple_provisioning_profile() else {
+    let Some(profile) = settings.apple_signing_provisioning_profile() else {
         return Ok(());
     };
     super::common::copy_file(profile, destination)

@@ -31,7 +31,8 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     let ipa = directory.join(format!("{}.ipa", settings.bundle_name()));
     common::print_bundling(&format!("{}.ipa", settings.bundle_name()))?;
     let file = File::create(&ipa).with_context(|| format!("Failed to create {ipa:?}"))?;
-    write_archive(file, &payload, &app.join(settings.binary_name()))?;
+    let executable = settings.single_executable()?;
+    write_archive(file, &payload, &app.join(executable.file_name()))?;
     Ok(vec![ipa])
 }
 

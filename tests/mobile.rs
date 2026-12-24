@@ -10,7 +10,8 @@ use std::{
 };
 
 /// Writes a package whose `[package.metadata.bundle]` table holds `bundle`,
-/// and returns a runner for `cargo bundle` in `dir`.
+/// plus a GUI executable table for the sole `postcard` binary, and returns a
+/// runner for `cargo bundle` in `dir`.
 fn project(dir: &Path, bundle: &str) -> impl Fn(&[&str], &Path) -> Output {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -19,7 +20,8 @@ fn project(dir: &Path, bundle: &str) -> impl Fn(&[&str], &Path) -> Output {
         format!(
             "[package]\nname = \"postcard\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\
              [package.metadata.bundle]\nname = \"Post Card\"\nidentifier = \"com.example.postcard\"\n\
-             {bundle}"
+             {bundle}\n\
+             [package.metadata.bundle.executables.postcard]\ngui = true\n"
         ),
     )
     .unwrap();
@@ -101,9 +103,10 @@ fn signed_project(
     }
     let run = project(
         dir,
-        "apple_signing_p12 = \"identity.p12\"\n\
-         apple_provisioning_profile = \"device.profile\"\n\
-         apple_signing_entitlements = \"claims.plist\"\n",
+        "[package.metadata.bundle.apple_signing]\n\
+         p12 = \"identity.p12\"\n\
+         provisioning_profile = \"device.profile\"\n\
+         entitlements = \"claims.plist\"\n",
     );
     let binary = dir.join("prebuilt");
     fs::write(&binary, macho(platform)).unwrap();

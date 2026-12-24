@@ -16,7 +16,8 @@ path = "src/main.rs"
 identifier = "com.example.peruser"
 name = "PerUser"
 short_description = "A fixture installed without elevation"
-bins = ["peruser"]
+
+[package.metadata.bundle.executables.peruser]
 
 # Opt out of the default per-machine install: the MSI then runs in the
 # per-user context and never prompts for elevation.

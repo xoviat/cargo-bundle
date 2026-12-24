@@ -57,7 +57,11 @@ const TRANSLATION_ENTRY_ENGLISH_US_UNICODE: [u8; 4] = [0x09, 0x04, 0xB0, 0x04];
 const WINDOWS_VERSION_COMPONENT_COUNT: usize = 4;
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
-    let exe_name = windows_executable_name(settings.binary_name());
+    // The bare `exe` format ships exactly one executable and adds no
+    // shortcuts; `Settings::single_executable` refuses any other selection
+    // rather than picking one.
+    let executable = settings.single_executable()?;
+    let exe_name = windows_executable_name(executable.file_name());
     common::print_bundling(&exe_name)?;
 
     let base_dir = settings.project_out_directory().join("bundle/exe");
@@ -65,22 +69,19 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         .with_context(|| format!("Failed to create output directory {base_dir:?}"))?;
 
     let output_exe = base_dir.join(&exe_name);
-    for executable in settings.executables() {
-        let output = base_dir.join(windows_executable_name(executable.file_name()));
-        fs::copy(executable.path(), &output).with_context(|| {
-            format!(
-                "Failed to copy executable {:?} to {output:?}",
-                executable.path()
-            )
-        })?;
-    }
+    fs::copy(executable.path(), &output_exe).with_context(|| {
+        format!(
+            "Failed to copy executable {:?} to {output_exe:?}",
+            executable.path()
+        )
+    })?;
 
     let svg_icon_path = settings
         .icon_files()
         .filter_map(|icon_path_result| icon_path_result.ok())
         .find(|path| path.extension() == Some(OsStr::new("svg")));
 
-    embed_resources(settings, &output_exe, svg_icon_path.as_deref())?;
+    embed_resources(settings, executable, &output_exe, svg_icon_path.as_deref())?;
     signing::sign_windows_artifact(settings, &output_exe)?;
 
     Ok(vec![output_exe])
@@ -88,16 +89,17 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
 
 fn embed_resources(
     settings: &Settings,
+    executable: &crate::bundle::settings::Executable,
     exe_path: &std::path::Path,
     svg_icon: Option<&std::path::Path>,
 ) -> crate::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        embed_resources_windows(settings, exe_path, svg_icon)
+        embed_resources_windows(settings, executable, exe_path, svg_icon)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (settings, exe_path, svg_icon);
+        let _ = (settings, executable, exe_path, svg_icon);
         common::print_warning(
             "Windows PE resource embedding (icons, version info) is only performed \
              when cargo-bundle itself is run on Windows.",
@@ -109,6 +111,7 @@ fn embed_resources(
 #[cfg(target_os = "windows")]
 fn embed_resources_windows(
     settings: &Settings,
+    executable: &crate::bundle::settings::Executable,
     exe_path: &std::path::Path,
     svg_icon: Option<&std::path::Path>,
 ) -> crate::Result<()> {
@@ -120,7 +123,7 @@ fn embed_resources_windows(
         .open()
         .with_context(|| "Failed to open PE resources for writing")?;
 
-    embed_version_info(settings, &resources)?;
+    embed_version_info(settings, executable, &resources)?;
 
     if let Some(svg_path) = svg_icon {
         embed_svg_icons(svg_path, &resources)?;
@@ -134,6 +137,7 @@ fn embed_resources_windows(
 #[cfg(target_os = "windows")]
 fn embed_version_info(
     settings: &Settings,
+    executable: &crate::bundle::settings::Executable,
     resources: &winres_edit::Resources,
 ) -> crate::Result<()> {
     use winres_edit::{Id, Resource, resource_type};
@@ -152,10 +156,10 @@ fn embed_version_info(
             "CompanyName",
             settings.authors_comma_separated().unwrap_or_default(),
         ),
-        ("InternalName", settings.binary_name().to_owned()),
+        ("InternalName", executable.file_name().to_owned()),
         (
             "OriginalFilename",
-            windows_executable_name(settings.binary_name()),
+            windows_executable_name(executable.file_name()),
         ),
     ];
 

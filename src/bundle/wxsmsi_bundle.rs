@@ -108,18 +108,20 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
     let mut component_refs = Vec::new();
     let mut start_menu_components = Vec::new();
     let mut desktop_components = Vec::new();
-    let main_icon_id = "main_ico_id";
+    // The product icon is package-wide; shortcuts reference it only when
+    // one was configured (otherwise Windows uses the target's own icon).
+    let icon_path = get_icon_path(settings);
+    let product_icon_id = "product_ico_id";
+    let shortcut_icon = icon_path.as_ref().map(|_| product_icon_id.to_string());
 
     // A component per executable, plus a Start Menu shortcut for every GUI
     // executable so that each of them gets its own entry point, and a
     // Desktop shortcut for the executables whose table asks for one.
-    for (index, executable) in settings.executables().iter().enumerate() {
+    for executable in settings.executables() {
         let file_id = sanitize_identifier(executable.file_name(), '_', false);
-        let component_id = if index == 0 {
-            "MainExecutableComponent".to_string()
-        } else {
-            format!("{file_id}_Component")
-        };
+        // Every executable gets the same kind of component; none of them is
+        // special.
+        let component_id = format!("{file_id}_Component");
         installfolder_components.push(Component {
             id: Some(component_id.clone()),
             guid: Some("*".to_string()),
@@ -163,7 +165,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                 name: display_name.clone(),
                 description: description.clone(),
                 target: target.clone(),
-                icon: main_icon_id.to_string(),
+                icon: shortcut_icon.clone(),
                 working_directory: "INSTALLDIR".to_string(),
             }),
             ..Component::default()
@@ -190,7 +192,7 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                     name: display_name.clone(),
                     description: description.clone(),
                     target: target.clone(),
-                    icon: main_icon_id.to_string(),
+                    icon: shortcut_icon.clone(),
                     working_directory: "INSTALLDIR".to_string(),
                 }),
                 ..Component::default()
@@ -201,40 +203,46 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         }
     }
 
-    let bin_dir = settings
-        .binary_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-
-    // Search for DLL files from binary_path and add them as components
-    let dll_components: Vec<Component> = std::fs::read_dir(bin_dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
-        .filter_map(|entry| {
-            let filename = entry.file_name().to_str()?.to_lowercase();
-            if filename.ends_with(".dll") {
-                let dll_path = entry.path();
-                let comp_id = format!("{}_Component", sanitize_identifier(&filename, '_', true));
-                let comp = Component {
-                    id: Some(comp_id.clone()),
-                    guid: Some("*".to_string()),
-                    file: Some(File {
-                        source: dll_path.to_str()?.to_string(),
-                        ..File::default()
-                    }),
-                    ..Component::default()
-                };
-
-                // Add DLL component references to component_refs
-                component_refs.push(ComponentRef { id: comp_id });
-                Some(comp)
-            } else {
-                None
-            }
-        })
+    // Search for DLL files next to the selected executables and add them as
+    // components.
+    let executable_directories: std::collections::BTreeSet<PathBuf> = settings
+        .executables()
+        .iter()
+        .filter_map(|executable| executable.path().parent().map(Path::to_path_buf))
         .collect();
+    let mut dll_components: Vec<Component> = Vec::new();
+    for bin_dir in executable_directories {
+        dll_components.extend(
+            std::fs::read_dir(&bin_dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
+                .filter_map(|entry| {
+                    let filename = entry.file_name().to_str()?.to_lowercase();
+                    if filename.ends_with(".dll") {
+                        let dll_path = entry.path();
+                        let comp_id =
+                            format!("{}_Component", sanitize_identifier(&filename, '_', true));
+                        let comp = Component {
+                            id: Some(comp_id.clone()),
+                            guid: Some("*".to_string()),
+                            file: Some(File {
+                                source: dll_path.to_str()?.to_string(),
+                                ..File::default()
+                            }),
+                            ..Component::default()
+                        };
+
+                        // Add DLL component references to component_refs
+                        component_refs.push(ComponentRef { id: comp_id });
+                        Some(comp)
+                    } else {
+                        None
+                    }
+                }),
+        );
+    }
 
     installfolder_components.extend(dll_components.clone());
 
@@ -273,19 +281,8 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
     if let Some(services) = settings.services() {
         for (key, service) in services {
             let executable_name = settings.service_executable(service)?;
-            let index = settings
-                .executables()
-                .iter()
-                .position(|executable| executable.file_name() == executable_name)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Executable `{executable_name}` is not part of this bundle")
-                })?;
             let file_id = sanitize_identifier(&executable_name, '_', false);
-            let component_id = if index == 0 {
-                "MainExecutableComponent".to_string()
-            } else {
-                format!("{file_id}_Component")
-            };
+            let component_id = format!("{file_id}_Component");
             let component = installfolder_components
                 .iter_mut()
                 .find(|component| component.id.as_deref() == Some(component_id.as_str()))
@@ -372,9 +369,9 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
                 id: "WixUILicenseRtf".to_string(),
                 value: license_rtf_path.to_str().unwrap_or("").to_string(),
             },
-            icon: Some(Icon {
-                id: main_icon_id.to_string(),
-                source_file: icon_path.to_str().unwrap_or("").to_string(),
+            icon: icon_path.as_ref().map(|path| Icon {
+                id: product_icon_id.to_string(),
+                source_file: path.to_string_lossy().into_owned(),
             }),
         },
         fragments: vec![
@@ -728,8 +725,8 @@ struct Shortcut {
     description: Option<String>,
     #[serde(rename = "@Target")]
     target: String,
-    #[serde(rename = "@Icon")]
-    icon: String,
+    #[serde(rename = "@Icon", skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
     #[serde(rename = "@WorkingDirectory")]
     working_directory: String,
 }
@@ -935,51 +932,54 @@ fn generate_license_rtf(rtf_path: &Path, settings: &Settings) -> crate::Result<(
     Ok(())
 }
 
-fn get_icon_path(settings: &Settings) -> PathBuf {
+/// The product icon of the package: the first configured bundle icon that
+/// WiX can consume, converted to `.ico` when necessary.  Returns `None`
+/// when the manifest configures no usable icon - shortcuts then fall back
+/// to the target executable's own icon.
+fn get_icon_path(settings: &Settings) -> Option<PathBuf> {
     let package_dir = settings
         .manifest_path()
         .parent()
         .unwrap_or_else(|| Path::new("."));
 
     // Try to get the first icon file from BundleSettings.icon
-    if let Some(icon_result) = settings.icon_files().next()
-        && let Ok(icon_path) = icon_result
-    {
-        let full_path = package_dir.join(icon_path);
+    let icon_result = settings.icon_files().next()?;
+    let Ok(icon_path) = icon_result else {
+        return None;
+    };
+    let full_path = package_dir.join(icon_path);
 
-        // Check if the icon file exists
-        if full_path.exists() {
-            let extension = full_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-
-            // WiX supports ICO, EXE, and DLL formats for icons
-            if matches!(extension.as_str(), "ico" | "exe" | "dll") {
-                return full_path;
-            }
-
-            let out_dir = settings.project_out_directory();
-
-            let file_stem = full_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("icon");
-
-            let ico_path = out_dir.join(format!("{file_stem}-generated.ico"));
-
-            if extension == "svg" {
-                // TODO: convert svg to appropriate format?
-            } else if convert_to_ico(&full_path, &ico_path).is_ok() {
-                return ico_path;
-            }
-        }
+    // Check if the icon file exists
+    if !full_path.exists() {
+        return None;
     }
 
-    // Fallback: use the executable file itself as the icon source
-    // EXE files can be used directly as icon sources in WiX
-    settings.binary_path().to_path_buf()
+    let extension = full_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // WiX supports ICO, EXE, and DLL formats for icons
+    if matches!(extension.as_str(), "ico" | "exe" | "dll") {
+        return Some(full_path);
+    }
+
+    let out_dir = settings.project_out_directory();
+    let file_stem = full_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("icon");
+    let ico_path = out_dir.join(format!("{file_stem}-generated.ico"));
+
+    if extension == "svg" {
+        // TODO: convert svg to appropriate format?
+        None
+    } else if convert_to_ico(&full_path, &ico_path).is_ok() {
+        Some(ico_path)
+    } else {
+        None
+    }
 }
 
 // Try to convert other formats to ICO

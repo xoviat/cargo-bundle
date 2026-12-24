@@ -65,7 +65,7 @@ fn build_application_bundle(settings: &Settings, base_directory: &Path) -> crate
 
     clear_existing_path(application_bundle_path.as_path())?;
 
-    osx_bundle::bundle_project_at(settings, base_directory)
+    osx_bundle::bundle_project_at(settings, base_directory, crate::bundle::PackageType::OsxDmg)
         .context("Failed to create application bundle for disk image")?;
 
     Ok(application_bundle_path)

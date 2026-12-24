@@ -21,8 +21,11 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         "x86_64" => Abi::X86_64,
         arch => anyhow::bail!("Unsupported Android architecture {arch:?}"),
     };
-    let library = settings
-        .binary_path()
+    // An APK carries one NativeActivity library; `Settings::single_executable`
+    // refuses any other selection rather than picking one.
+    let executable = settings.single_executable()?;
+    let library = executable
+        .path()
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("lib")?.strip_suffix(".so"))
@@ -59,7 +62,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
                 .with_context(|| format!("Invalid Android permission {permission:?}"))?,
         );
     }
-    apk.native_library_bytes(abi, library.parse()?, settings.binary_path())?;
+    apk.native_library_bytes(abi, library.parse()?, executable.path())?;
     for resource in settings.resource_files() {
         let resource = resource?;
         apk.asset(

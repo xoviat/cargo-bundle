@@ -19,7 +19,11 @@ path = "cmd/helper/main.go"
 name = "Mixed App"
 identifier = "com.example.mixed-app"
 short_description = "A mixed Rust and Go application"
-bins = ["mixed-rust", "mixed-go"]
 
-[package.metadata.bundle.bin.mixed-go]
-short_description = "The Go helper in a mixed-language bundle"
+# Two peer executables, one per language: each is built by its own
+# compiler, and neither has any special status.
+[package.metadata.bundle.executables.mixed-rust]
+short_description = "The Rust half of a mixed-language bundle"
+
+[package.metadata.bundle.executables.mixed-go]
+short_description = "The Go half of a mixed-language bundle"

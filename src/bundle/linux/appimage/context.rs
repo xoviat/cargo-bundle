@@ -16,9 +16,11 @@ pub(super) struct AppImageContext {
 impl AppImageContext {
     pub(super) fn new(settings: &Settings) -> crate::Result<Self> {
         let architecture = determine_appimage_architecture(settings.binary_arch())?;
+        // The package identity comes from the Cargo package, never from a
+        // selected executable.
         let package_base_name = format!(
             "{}_{}_{}",
-            settings.binary_name(),
+            settings.package_name(),
             settings.version_string(),
             architecture
         );

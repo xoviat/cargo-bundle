@@ -26,5 +26,11 @@ can be bundled with cargo-bundle, as well as a test-case for
 cargo-bundle's support for bundling crate examples.
 """
 
-[package.metadata.bundle.osx]
+# The application is a GUI program, so it gets a launcher of its own.
+[package.metadata.bundle.executables.hello]
+gui = true
+name = "hello"
+short_description = "An example of a bundled application"
+
+[package.metadata.bundle.macos]
 dmg_background = "dmg-background.svg"

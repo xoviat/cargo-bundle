@@ -3,7 +3,7 @@ name = "goodbye"
 version = "0.1.0"
 authors = ["George Burton <burtonageo@gmail.com>"]
 license = "MIT OR Apache-2.0"
-description = "Example CLI application showing PNG icon bundling"
+description = "Example application showing PNG icon bundling"
 edition = "2021"
 publish = false
 
@@ -15,17 +15,26 @@ name = "Goodbye"
 identifier = "io.github.burtonageo.cargo-bundle.goodbye"
 icon = ["icon32x32.png", "icon128x128.png"]
 category = "Developer Tool"
-short_description = "An example CLI application showing PNG icon bundling"
+short_description = "An example application showing PNG icon bundling"
 long_description = """
-A simple command-line application that demonstrates bundling a Rust binary
+A simple application that demonstrates bundling a Rust binary
 with PNG icons using cargo-bundle.
 """
-appimage_metainfo_path = "goodbye.metainfo.xml"
 
-[package.metadata.bundle.linux.localizations.fr]
+[package.metadata.bundle.appimage]
+metainfo_path = "goodbye.metainfo.xml"
+
+# A GUI application with a launcher of its own: its icons, localizations and
+# desktop actions all live in this table.
+[package.metadata.bundle.executables.goodbye]
+gui = true
+name = "Goodbye"
+short_description = "An example application showing PNG icon bundling"
+
+[package.metadata.bundle.executables.goodbye.linux.localizations.fr]
 Name = "Au revoir"
-Comment = "Une application CLI d'exemple montrant l'empaquetage d'icônes PNG"
+Comment = "Une application d'exemple montrant l'empaquetage d'icônes PNG"
 
-[package.metadata.bundle.linux.localizations.de]
+[package.metadata.bundle.executables.goodbye.linux.localizations.de]
 Name = "Auf Wiedersehen"
-Comment = "Eine Beispiel-CLI-Anwendung für das Bündeln von PNG-Symbolen"
+Comment = "Eine Beispiel-Anwendung für das Bündeln von PNG-Symbolen"

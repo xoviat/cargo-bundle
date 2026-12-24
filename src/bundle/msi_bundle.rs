@@ -30,7 +30,8 @@ const UUID_NAMESPACE: [u8; 16] = [
     0xfd, 0x85, 0x95, 0xa8, 0x17, 0xa3, 0x47, 0x4e, 0xa6, 0x16, 0x76, 0x14, 0x8d, 0xfa, 0x0c, 0x7b,
 ];
 
-// Info about a resource file (including the main executable) in the bundle.
+// Info about a resource file (including every shipped executable) in the
+// bundle.
 struct ResourceInfo {
     // The path to the existing file that will be bundled as a resource.
     source_path: PathBuf,
@@ -153,7 +154,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
             .with_context(|| "Failed to generate Shortcut table")?;
         create_registry_table(&mut package, settings, &gui_executables, &bindings)
             .with_context(|| "Failed to generate Registry table")?;
-        create_remove_file_table(&mut package, &gui_executables, &bindings)
+        create_remove_file_table(&mut package, &bindings)
             .with_context(|| "Failed to generate RemoveFile table")?;
     }
     super::msi_ui::create_tables(
@@ -796,6 +797,9 @@ struct ComponentBindings {
     // Registry-keyed components that own a Desktop shortcut, one per
     // executable that asks for one.
     desktop_shortcuts: HashMap<String, String>,
+    // The component that owns the Start Menu product folder, created when
+    // the package creates a Start Menu at all.
+    start_menu_folder: Option<String>,
 }
 
 fn collect_component_bindings(
@@ -809,6 +813,7 @@ fn collect_component_bindings(
         executables: HashMap::new(),
         shortcuts: HashMap::new(),
         desktop_shortcuts: HashMap::new(),
+        start_menu_folder: None,
     };
     let mut service_hosts = Vec::<String>::new();
     if let Some(services) = settings.services() {
@@ -854,6 +859,17 @@ fn collect_component_bindings(
                     .insert(file_name.to_string(), component);
             }
         }
+    }
+    // The Start Menu product folder gets its own component: the row that
+    // removes the folder during uninstall needs a component to hang off,
+    // and no shortcut of any particular executable may own it.
+    if !bindings.shortcuts.is_empty() {
+        bindings.extras.push(ExtraComponentInfo {
+            key: "StartMenuFolderComponent".to_string(),
+            directory_key: PROGRAM_MENU_DIR.to_string(),
+            key_path: "ShortcutRegistry_folder".to_string(),
+        });
+        bindings.start_menu_folder = Some("StartMenuFolderComponent".to_string());
     }
     for (index, (key, service)) in settings.services().into_iter().flatten().enumerate() {
         let service_name = service.service_name(key);
@@ -1110,9 +1126,10 @@ fn start_menu_folder_name(settings: &Settings) -> String {
 }
 
 // The name of the application icon in the `Icon` database table.  Icon names
-// are identifiers, so they are sanitized like file keys.
+// are identifiers, so they are sanitized like file keys.  The name is
+// package-derived: it never depends on a selected executable.
 fn app_icon_name(settings: &Settings) -> String {
-    sanitize_file_key(&format!("{}.ico", settings.binary_name()))
+    sanitize_file_key(&format!("{}.ico", settings.package_name()))
 }
 
 // Creates and populates the `Feature` database table for the package.  The
@@ -1303,7 +1320,7 @@ fn create_media_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate:
 }
 
 // Creates and populates the `File` database table for the package, with one
-// entry for each resource file to be installed (including the main
+// entry for each resource file to be installed (including every shipped
 // executable).
 fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::Result<()> {
     package.create_table(
@@ -1654,6 +1671,19 @@ fn create_registry_table(
             ]);
         }
     }
+    // The Start Menu product folder's own component carries its registry
+    // value, so it can own the folder-removal row without borrowing a
+    // component that belongs to an executable.
+    if let Some(folder_component) = &bindings.start_menu_folder {
+        rows.push(vec![
+            msi::Value::Str("ShortcutRegistry_folder".to_string()),
+            msi::Value::Int(1), // HKCU
+            msi::Value::Str(key.clone()),
+            msi::Value::Str("installed_folder".to_string()),
+            msi::Value::from("#1"),
+            msi::Value::Str(folder_component.clone()),
+        ]);
+    }
     package.insert_rows(msi::Insert::into("Registry").rows(rows))?;
     Ok(())
 }
@@ -1661,13 +1691,9 @@ fn create_registry_table(
 // Removes go-msi's Start Menu product folder during uninstall.
 fn create_remove_file_table(
     package: &mut Package,
-    gui_executables: &[&Executable],
     bindings: &ComponentBindings,
 ) -> crate::Result<()> {
-    let Some(entry) = gui_executables.first() else {
-        return Ok(());
-    };
-    let Some(component) = bindings.shortcuts.get(entry.file_name()) else {
+    let Some(component) = &bindings.start_menu_folder else {
         return Ok(());
     };
     package.create_table(
@@ -1863,7 +1889,7 @@ mod tests {
         let msi_path = paths.first().expect("expected an MSI bundle");
         let mut package = msi::open(msi_path).unwrap();
 
-        // Every entry of `bins` is installed: the `File` table keeps the
+        // Every selected executable is installed: the `File` table keeps the
         // real name in `FileName` and an identifier-safe key in `File`.
         let file_keys = column(&mut package, "File", 0);
         let file_names = column(&mut package, "File", 2);
@@ -1932,7 +1958,13 @@ mod tests {
             );
         }
         assert!(package.has_table("Registry"));
-        assert_eq!(column(&mut package, "Registry", 3).len(), 2);
+        let registry_names = column(&mut package, "Registry", 3);
+        // One value per Start Menu shortcut, plus the product folder's own.
+        assert_eq!(registry_names.len(), 3, "{registry_names:?}");
+        assert!(
+            registry_names.iter().any(|name| name == "installed_folder"),
+            "the Start Menu product folder must have a component of its own: {registry_names:?}"
+        );
         let removed = column(&mut package, "RemoveFile", 3);
         assert!(removed.iter().any(|entry| entry == "ProgramMenuSubfolder"));
 
@@ -1998,18 +2030,26 @@ mod tests {
         }
     }
 
-    /// `desktop_shortcut` is specified per bin: the executables whose table
-    /// asks for one are installed on the desktop in addition to the Start
-    /// Menu, and the ones that do not are not.
+    /// `desktop_shortcut` is specified per executable: the executables whose
+    /// table asks for one are installed on the desktop in addition to the
+    /// Start Menu, and the ones that do not are not.
     #[test]
     fn msi_creates_desktop_shortcuts_for_the_bins_that_ask() {
         let _guard = lock_bundle();
         let settings = fixture_settings_in("desktop-shortcut", "msi");
-        // The main executable takes the flag from the package table, the
-        // tool from its own `[bin]` table, the CLI from neither.
-        assert!(settings.executables()[0].desktop_shortcut());
-        assert!(settings.executables()[1].desktop_shortcut());
-        assert!(!settings.executables()[2].desktop_shortcut());
+        // The application and the tool ask for a Desktop shortcut, the CLI
+        // executable does not.
+        let shortcut_flag = |name: &str| {
+            settings
+                .executables()
+                .iter()
+                .find(|executable| executable.name() == name)
+                .unwrap()
+                .desktop_shortcut()
+        };
+        assert!(shortcut_flag("deskshortcut"));
+        assert!(shortcut_flag("deskshortcut-tool"));
+        assert!(!shortcut_flag("deskshortcut-cli"));
         let paths = bundle_project(&settings).unwrap();
         let msi_path = paths.first().expect("expected an MSI bundle");
         let mut package = msi::open(msi_path).unwrap();
@@ -2082,8 +2122,15 @@ mod tests {
                 "{key_path} missing from the Registry table: {registry:?}"
             );
         }
-        // Two Start Menu registry values and two Desktop ones.
-        assert_eq!(registry.len(), 4, "{registry:?}");
+        // Two Start Menu registry values, two Desktop ones, and one for the
+        // product folder itself.
+        assert_eq!(registry.len(), 5, "{registry:?}");
+        assert!(
+            registry
+                .iter()
+                .any(|entry| entry == "ShortcutRegistry_folder"),
+            "{registry:?}"
+        );
 
         // The Desktop components are installed with the main feature.
         let features = column(&mut package, "FeatureComponents", 1);
@@ -2094,6 +2141,63 @@ mod tests {
                 "{component} is not installed"
             );
         }
+    }
+
+    /// A bundle of non-GUI executables and a service installs its files and
+    /// its service rows, and creates no application shortcuts at all.
+    #[test]
+    fn msi_installs_a_service_only_bundle_without_shortcuts() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings_in("headless-service", "msi");
+        assert!(settings.gui_executables().is_empty());
+        let paths = bundle_project(&settings).unwrap();
+        let mut package = msi::open(paths.first().unwrap()).unwrap();
+
+        // Every executable is installed.
+        let file_names = column(&mut package, "File", 2);
+        for name in ["headless-cli.exe", "headlessd.exe"] {
+            assert!(
+                file_names
+                    .iter()
+                    .any(|file| file.rsplit('|').next() == Some(name)),
+                "{name} missing from the File table: {file_names:?}"
+            );
+        }
+
+        // No Start Menu folder, no Desktop folder and no shortcuts.
+        let directories = column(&mut package, "Directory", 0);
+        for directory in ["ProgramMenuFolder", "ProgramMenuSubfolder", "DesktopFolder"] {
+            assert!(
+                !directories.iter().any(|entry| entry == directory),
+                "{directory} must not be created for a bundle without GUI executables: {directories:?}"
+            );
+        }
+        let shortcuts = package
+            .select_rows(msi::Select::table("Shortcut"))
+            .map(|rows| rows.count())
+            .unwrap_or(0);
+        assert_eq!(
+            shortcuts, 0,
+            "a bundle without GUI executables has no application shortcuts"
+        );
+
+        // The service is installed and bound to its host executable.
+        assert!(package.has_table("ServiceInstall"));
+        let service_rows: Vec<_> = package
+            .select_rows(msi::Select::table("ServiceInstall"))
+            .unwrap()
+            .collect();
+        assert_eq!(service_rows.len(), 1);
+        assert_eq!(cell(&service_rows[0], 1), "headlessd");
+        let component = cell(&service_rows[0], 11);
+        let components = column(&mut package, "Component", 0);
+        let key_paths = column(&mut package, "Component", 5);
+        let index = components
+            .iter()
+            .position(|entry| entry == &component)
+            .unwrap_or_else(|| panic!("component {component} does not exist"));
+        assert_eq!(key_paths[index], "headlessd.exe");
+        assert!(package.has_table("ServiceControl"));
     }
 
     #[test]
@@ -2584,8 +2688,15 @@ mod tests {
     fn msi_filename_and_product_name_come_from_package_not_binary_display_name() {
         let _guard = lock_bundle();
         let settings = fixture_settings_in("msi-package-name", "msi");
-        assert_eq!(settings.binary_name(), "gui.exe");
-        assert_eq!(settings.bundle_name(), "Bundle GUI Name");
+        // The fixture ships one GUI executable whose launcher name is only
+        // used where a launcher is generated.
+        assert_eq!(settings.executables().len(), 1);
+        assert_eq!(settings.executables()[0].file_name(), "gui.exe");
+        assert_eq!(
+            settings.executables()[0].display_name(),
+            Some("Bundle GUI Name")
+        );
+        assert_eq!(settings.bundle_name(), "pkg-name");
         let paths = bundle_project(&settings).unwrap();
         assert_eq!(paths[0].file_name().unwrap(), "pkg-name.msi");
         let mut package = msi::open(&paths[0]).unwrap();

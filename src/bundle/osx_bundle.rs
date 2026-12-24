@@ -21,6 +21,8 @@
 use super::common::{self, read_file};
 use super::signing;
 use crate::Settings;
+use crate::bundle::entry_point::{self, EntryPoint};
+use crate::bundle::settings::{Executable, PackageType};
 use anyhow::Context;
 use image::imageops::FilterType::Lanczos3;
 use image::{self, GenericImageView};
@@ -35,11 +37,19 @@ use std::path::{Path, PathBuf};
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     let base_dir = settings.project_out_directory().join("bundle/osx");
-    let path = bundle_project_at(settings, &base_dir)?;
+    let path = bundle_project_at(settings, &base_dir, PackageType::OsxBundle)?;
     Ok(vec![path])
 }
 
-pub fn bundle_project_at(settings: &Settings, output_dir: &Path) -> crate::Result<PathBuf> {
+pub fn bundle_project_at(
+    settings: &Settings,
+    output_dir: &Path,
+    format: PackageType,
+) -> crate::Result<PathBuf> {
+    // A `.app` launches exactly one executable; which one is decided by the
+    // format's inference rules and has no effect on any other format.
+    let entry_point = entry_point::resolve(settings, format)?
+        .expect("a single-application container always needs an entry point");
     let app_bundle_name = format!("{}.app", settings.bundle_name());
     common::print_bundling(&app_bundle_name)?;
     let app_bundle_path = output_dir.join(&app_bundle_name);
@@ -54,10 +64,11 @@ pub fn bundle_project_at(settings: &Settings, output_dir: &Path) -> crate::Resul
     let resources_dir = bundle_directory.join("Resources");
 
     let bundle_icon_file: Option<PathBuf> = {
-        create_icns_file(&resources_dir, settings).with_context(|| "Failed to create app icon")?
+        create_icns_file(&resources_dir, settings, entry_point.executable())
+            .with_context(|| "Failed to create app icon")?
     };
 
-    create_info_plist(&bundle_directory, bundle_icon_file, settings)
+    create_info_plist(&bundle_directory, bundle_icon_file, settings, &entry_point)
         .with_context(|| "Failed to create Info.plist")?;
 
     let copied = copy_frameworks_to_bundle(&bundle_directory, settings)
@@ -74,9 +85,9 @@ pub fn bundle_project_at(settings: &Settings, output_dir: &Path) -> crate::Resul
     }
 
     copy_binary_to_bundle(&bundle_directory, settings)
-        .with_context(|| format!("Failed to copy binary from {:?}", settings.binary_path()))?;
+        .with_context(|| "Failed to copy the bundle's executables")?;
 
-    if let Some(localizations) = settings.osx_localizations() {
+    if let Some(localizations) = settings.macos_localizations() {
         localizations
             .write_to_directory(&resources_dir)
             .with_context(|| "Failed to write localisation files")?;
@@ -158,23 +169,30 @@ impl<T: AsRef<str>> PlistEntryFormatter for T {
 const FRAMEWORKS_RPATH: &str = "@executable_path/../Frameworks";
 
 fn add_rpath(bundle_directory: &Path, settings: &Settings) -> crate::Result<()> {
-    let bin = bundle_directory.join("MacOS").join(settings.binary_name());
+    // Every shipped executable that links the bundled frameworks gets the
+    // rpath; no executable is singled out.
+    for executable in settings.executables() {
+        let bin = bundle_directory.join("MacOS").join(executable.file_name());
 
-    let dyinfo = DylibInfo::inspect(&bin)?;
+        let dyinfo = match DylibInfo::inspect(&bin) {
+            Ok(dyinfo) => dyinfo,
+            Err(_) => continue,
+        };
 
-    if dyinfo.has_rpath(FRAMEWORKS_RPATH) {
-        //rpath already in dylib
-        return Ok(());
-    }
+        if dyinfo.has_rpath(FRAMEWORKS_RPATH) {
+            // rpath already in dylib
+            continue;
+        }
 
-    if !std::process::Command::new("install_name_tool")
-        .arg("-add_rpath")
-        .arg(FRAMEWORKS_RPATH)
-        .arg(bin)
-        .status()?
-        .success()
-    {
-        anyhow::bail!("failed to execute install_name_tool");
+        if !std::process::Command::new("install_name_tool")
+            .arg("-add_rpath")
+            .arg(FRAMEWORKS_RPATH)
+            .arg(bin)
+            .status()?
+            .success()
+        {
+            anyhow::bail!("failed to execute install_name_tool");
+        }
     }
 
     Ok(())
@@ -184,6 +202,7 @@ fn create_info_plist(
     bundle_dir: &Path,
     bundle_icon_file: Option<PathBuf>,
     settings: &Settings,
+    entry_point: &EntryPoint<'_>,
 ) -> crate::Result<()> {
     let build_number = jiff::fmt::strtime::format("%Y%m%d.%H%M%S", jiff::Timestamp::now())?;
     let file = &mut common::create_file(&bundle_dir.join("Info.plist"))?;
@@ -208,7 +227,7 @@ fn create_info_plist(
     write!(
         file,
         "  <key>CFBundleExecutable</key>\n  <string>{}</string>\n",
-        settings.binary_name()
+        entry_point.file_name()
     )?;
     if let Some(path) = bundle_icon_file {
         write!(
@@ -241,7 +260,7 @@ fn create_info_plist(
         "  <key>CFBundleShortVersionString</key>\n  <string>{}</string>\n",
         settings.version_string()
     )?;
-    if !settings.osx_url_schemes().is_empty() {
+    if !settings.macos_url_schemes().is_empty() {
         write!(
             file,
             "  <key>CFBundleURLTypes</key>\n  \
@@ -255,7 +274,7 @@ fn create_info_plist(
                        <array>\n",
             settings.bundle_name().format_plist_entry()
         )?;
-        for scheme in settings.osx_url_schemes() {
+        for scheme in settings.macos_url_schemes() {
             writeln!(
                 file,
                 "        <string>{}</string>",
@@ -284,7 +303,7 @@ fn create_info_plist(
                 .format_plist_entry()
         )?;
     }
-    if let Some(version) = settings.osx_minimum_system_version() {
+    if let Some(version) = settings.macos_minimum_system_version() {
         write!(
             file,
             "  <key>LSMinimumSystemVersion</key>\n  \
@@ -292,6 +311,11 @@ fn create_info_plist(
         )?;
     }
     write!(file, "  <key>LSRequiresCarbon</key>\n  <true/>\n")?;
+    if entry_point.is_background_only() {
+        // The launch target is a headless program: the app must not appear
+        // in the Dock or the app switcher.
+        write!(file, "  <key>LSBackgroundOnly</key>\n  <true/>\n")?;
+    }
     write!(file, "  <key>NSHighResolutionCapable</key>\n  <true/>\n")?;
     if let Some(copyright) = settings.copyright_string() {
         write!(
@@ -301,7 +325,7 @@ fn create_info_plist(
             copyright.format_plist_entry()
         )?;
     }
-    for plist in settings.osx_info_plist_exts() {
+    for plist in settings.macos_info_plist_exts() {
         let plist = plist?;
         let contents = read_file(&plist)?;
         write!(file, "{:}", contents.format_plist_entry())?
@@ -323,7 +347,7 @@ fn copy_framework_from(dest_dir: &Path, framework: &str, src_dir: &Path) -> crat
 }
 
 fn copy_frameworks_to_bundle(bundle_directory: &Path, settings: &Settings) -> crate::Result<i32> {
-    let frameworks = settings.osx_frameworks();
+    let frameworks = settings.macos_frameworks();
     if frameworks.is_empty() {
         return Ok(0);
     }
@@ -377,7 +401,7 @@ fn copy_frameworks_to_bundle(bundle_directory: &Path, settings: &Settings) -> cr
 }
 
 fn copy_plugins_to_bundle(bundle_directory: &Path, settings: &Settings) -> crate::Result<()> {
-    let plugins = settings.osx_plugins();
+    let plugins = settings.macos_plugins();
     if plugins.is_empty() {
         return Ok(());
     }
@@ -398,13 +422,21 @@ fn copy_plugins_to_bundle(bundle_directory: &Path, settings: &Settings) -> crate
 fn create_icns_file(
     resources_dir: &PathBuf,
     settings: &Settings,
+    launch: &Executable,
 ) -> crate::Result<Option<PathBuf>> {
-    if settings.icon_files().count() == 0 {
+    // A single-application container uses its GUI executable's icon set,
+    // falling back to the bundle-wide icons; a headless app uses the bundle
+    // icons directly.  Nothing depends on an executable's position.
+    let icon_files = || match launch.is_gui() {
+        true => settings.icon_files_for(launch),
+        false => settings.icon_files(),
+    };
+    if icon_files().count() == 0 {
         return Ok(None);
     }
 
     // If one of the icon files is an SVG, convert it via resvg + icns crate.
-    for icon_path in settings.icon_files() {
+    for icon_path in icon_files() {
         let icon_path = icon_path?;
         if icon_path.extension() == Some(OsStr::new("svg")) {
             fs::create_dir_all(resources_dir)?;
@@ -418,7 +450,7 @@ fn create_icns_file(
     }
 
     // If one of the icon files is already an ICNS file, just use that.
-    for icon_path in settings.icon_files() {
+    for icon_path in icon_files() {
         let icon_path = icon_path?;
         if icon_path.extension() == Some(OsStr::new("icns")) {
             let mut dest_path = resources_dir.to_path_buf();
@@ -455,7 +487,7 @@ fn create_icns_file(
     }
 
     let mut images_to_resize: Vec<(image::DynamicImage, u32, u32)> = vec![];
-    for icon_path in settings.icon_files() {
+    for icon_path in icon_files() {
         let icon_path = icon_path?;
         if icon_path.extension() == Some(OsStr::new("svg")) {
             continue;
@@ -569,4 +601,98 @@ fn make_icns_image(img: image::DynamicImage) -> io::Result<icns::Image> {
         }
     };
     icns::Image::from_data(pixel_format, img.width(), img.height(), img.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cli;
+    use clap::Parser;
+
+    /// A throwaway package with one binary per name in `bins` plus `bundle`
+    /// as its `[package.metadata.bundle]` table, and the settings read from
+    /// it.  The package is returned so it outlives the settings.
+    fn settings_for(bins: &[&str], bundle: &str) -> (tempfile::TempDir, Settings) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"peer\"\nversion = \"1.2.3\"\nedition = \"2021\"\n\n[workspace]\n",
+        );
+        for name in bins {
+            let relative = format!("src/bin/{name}.rs");
+            std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+            std::fs::write(dir.path().join(&relative), "fn main() {}\n").unwrap();
+            manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = \"{relative}\"\n");
+        }
+        manifest += bundle;
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+
+        let cli = Cli::try_parse_from(["cargo-bundle", "--format", "osx"]).unwrap();
+        let settings = Settings::new(dir.path().to_path_buf(), &cli).unwrap();
+        (dir, settings)
+    }
+
+    /// Renders `Info.plist` for the format's resolved entry point.
+    fn info_plist(settings: &Settings) -> String {
+        let entry_point = entry_point::resolve(settings, PackageType::OsxBundle)
+            .unwrap()
+            .expect("the osx format always needs an entry point");
+        let dir = tempfile::tempdir().unwrap();
+        create_info_plist(dir.path(), None, settings, &entry_point).unwrap();
+        std::fs::read_to_string(dir.path().join("Info.plist")).unwrap()
+    }
+
+    /// The sole GUI executable becomes `CFBundleExecutable`.
+    #[test]
+    fn the_gui_executable_is_the_bundle_executable() {
+        let (_dir, settings) = settings_for(
+            &["app", "helper"],
+            "\n[package.metadata.bundle]\nidentifier = \"com.example.peer\"\n\
+             [package.metadata.bundle.executables.app]\ngui = true\n\
+             [package.metadata.bundle.executables.helper]\n",
+        );
+        let plist = info_plist(&settings);
+        assert!(
+            plist.contains("<key>CFBundleExecutable</key>\n  <string>app</string>"),
+            "{plist}"
+        );
+        assert!(!plist.contains("LSBackgroundOnly"), "{plist}");
+        assert!(
+            plist.contains("<key>CFBundleIdentifier</key>\n  <string>com.example.peer</string>"),
+            "{plist}"
+        );
+    }
+
+    /// A headless launch target is marked `LSBackgroundOnly`, whether it was
+    /// inferred from a lone binary or named by `macos.entrypoint`.
+    #[test]
+    fn a_headless_launch_target_is_marked_background_only() {
+        let (_dir, settings) = settings_for(
+            &["cli"],
+            "\n[package.metadata.bundle]\nidentifier = \"com.example.peer\"\n\
+             [package.metadata.bundle.executables.cli]\n",
+        );
+        let plist = info_plist(&settings);
+        assert!(
+            plist.contains("<key>CFBundleExecutable</key>\n  <string>cli</string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>LSBackgroundOnly</key>\n  <true/>"),
+            "{plist}"
+        );
+
+        let (_dir, settings) = settings_for(
+            &["alpha", "beta"],
+            "\n[package.metadata.bundle]\nidentifier = \"com.example.peer\"\n\
+             [package.metadata.bundle.executables.alpha]\n\
+             [package.metadata.bundle.executables.beta]\n\
+             [package.metadata.bundle.macos]\nentrypoint = \"beta\"\n",
+        );
+        let plist = info_plist(&settings);
+        assert!(
+            plist.contains("<key>CFBundleExecutable</key>\n  <string>beta</string>"),
+            "{plist}"
+        );
+        assert!(plist.contains("LSBackgroundOnly"), "{plist}");
+    }
 }

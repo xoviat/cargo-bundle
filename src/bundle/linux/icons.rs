@@ -1,6 +1,6 @@
 //! FreeDesktop hicolor icon theme installation for Linux packages.
 
-use crate::bundle::{Settings, common};
+use crate::bundle::common;
 use image::GenericImageView;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -84,16 +84,11 @@ fn install_other_icon(
     Ok(())
 }
 
-/// Generate the icon files and store them under the `data_dir`.
-pub fn generate_icon_files(settings: &Settings, data_dir: &Path) -> crate::Result<()> {
-    install_icon_files(settings.icon_files(), settings.binary_name(), data_dir)
-}
-
-/// Install one executable's icon files, named after that executable, under
+/// Install one launcher's icon files, named after that launcher, under
 /// the `data_dir`.
 pub fn install_icon_files(
     icon_files: impl Iterator<Item = crate::Result<PathBuf>>,
-    binary_name: &str,
+    launcher_name: &str,
     data_dir: &Path,
 ) -> crate::Result<()> {
     let base_directory = data_dir.join("usr/share/icons/hicolor");
@@ -105,13 +100,13 @@ pub fn install_icon_files(
             Some("svg") => {
                 let scalable_directory = base_directory.join("scalable/apps");
                 std::fs::create_dir_all(&scalable_directory)?;
-                let destination = scalable_directory.join(format!("{binary_name}.svg"));
+                let destination = scalable_directory.join(format!("{launcher_name}.svg"));
                 common::copy_file(&icon_path, &destination)?;
             }
             Some("png") => {
-                install_png_icon(&icon_path, &base_directory, binary_name, &mut seen_sizes)?;
+                install_png_icon(&icon_path, &base_directory, launcher_name, &mut seen_sizes)?;
             }
-            _ => install_other_icon(&icon_path, &base_directory, binary_name, &mut seen_sizes)?,
+            _ => install_other_icon(&icon_path, &base_directory, launcher_name, &mut seen_sizes)?,
         }
     }
     Ok(())

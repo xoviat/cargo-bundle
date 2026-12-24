@@ -20,7 +20,8 @@ path = "src/main.rs"
 identifier = "com.example.upgradecode"
 name = "UpgradeCode"
 short_description = "A fixture with a pinned UpgradeCode"
-bins = ["upgradecode"]
+
+[package.metadata.bundle.executables.upgradecode]
 
 # Pin the UpgradeCode instead of deriving one from the name and authors, so
 # the package keeps upgrading a product line fixed elsewhere.

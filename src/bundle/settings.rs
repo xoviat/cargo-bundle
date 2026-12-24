@@ -2,10 +2,10 @@ use super::category::AppCategory;
 use super::common::print_warning;
 use super::licenses;
 use super::localization::{LinuxDesktopLocale, LinuxDesktopLocalizations, OsxLocalizations};
+use anyhow::Context;
 use cargo_metadata::{Metadata, MetadataCommand, Package, TargetKind};
 use serde_json::Value;
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -101,25 +101,76 @@ impl PackageType {
         ]
     }
 
-    /// Whether this format can carry an entry point for each of several GUI
-    /// applications (`.desktop` files, Start Menu and Desktop shortcuts).
-    ///
-    /// Formats that build a single application container (`.app`, AppImage,
-    /// iOS and Android bundles) or a bare executable have exactly one entry
-    /// point and return `false`.
-    pub const fn supports_multiple_gui_apps(&self) -> bool {
+    /// Whether this format builds a single application container that needs
+    /// one resolved launch target (a `.app` or an AppImage).
+    pub const fn is_single_application_container(&self) -> bool {
         matches!(
             self,
-            PackageType::Deb | PackageType::WindowsMsi | PackageType::WxsMsi
+            PackageType::OsxBundle | PackageType::OsxDmg | PackageType::AppImage
+        )
+    }
+
+    /// Whether this format ships exactly one executable and no more (the
+    /// iOS/Android bundles and the bare Windows executable).
+    pub const fn requires_single_executable(&self) -> bool {
+        matches!(
+            self,
+            PackageType::IosBundle
+                | PackageType::IosIpa
+                | PackageType::AndroidApk
+                | PackageType::WindowsBundle
+        )
+    }
+
+    /// Whether that single executable must be a GUI application.  The bare
+    /// Windows executable may be a console program, but an application bundle
+    /// needs a GUI to launch.
+    pub const fn requires_gui_executable(&self) -> bool {
+        matches!(
+            self,
+            PackageType::IosBundle | PackageType::IosIpa | PackageType::AndroidApk
         )
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum BuildArtifact {
-    Main,
-    Bin(String),
-    Example(String),
+/// The Cargo target kind an executable is built from.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    serde::Deserialize,
+    serde::Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutableKind {
+    /// A `[[bin]]` target.  This is the default.
+    #[default]
+    Bin,
+    /// An `[[example]]` target, built into the examples output directory.
+    Example,
+}
+
+impl ExecutableKind {
+    /// The `kind` value that names this target kind in the manifest.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bin => "bin",
+            Self::Example => "example",
+        }
+    }
+
+    /// The Cargo target kind this executable is built from.
+    pub const fn target_kind(self) -> TargetKind {
+        match self {
+            Self::Bin => TargetKind::Bin,
+            Self::Example => TargetKind::Example,
+        }
+    }
 }
 
 /// A single FreeDesktop desktop action.
@@ -166,27 +217,89 @@ pub struct LinuxSigningSettings {
     pub identity_token_env: String,
 }
 
+/// Per-executable FreeDesktop launcher settings, under
+/// `[package.metadata.bundle.executables.<name>.linux]`.
+///
+/// Every GUI executable carries its own complete set: these settings are
+/// never inherited from the package table or from another executable.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct LinuxSettings {
-    mime_types: Option<Vec<String>>,
-    exec_args: Option<String>,
-    use_terminal: Option<bool>,
-    localizations: Option<HashMap<String, LinuxDesktopLocale>>,
-    startup_wm_class: Option<String>,
-    desktop_actions: Option<HashMap<String, DesktopAction>>,
+pub struct ExecutableLinuxSettings {
+    /// MIME types the application handles (`MimeType=`).
+    pub mime_types: Option<Vec<String>>,
+    /// Extra arguments appended to `Exec=` (for example `%F`).
+    pub exec_args: Option<String>,
+    /// Whether the launcher runs in a terminal (`Terminal=`).  Defaults to
+    /// `false`.
+    pub use_terminal: Option<bool>,
+    /// Localized `Name`/`Comment`/... values for the `.desktop` file.
+    pub localizations: Option<HashMap<String, LinuxDesktopLocale>>,
+    /// `StartupWMClass` for the `.desktop` entry.
+    pub startup_wm_class: Option<String>,
+    /// Desktop actions emitted as `[Desktop Action <id>]` groups.
+    pub desktop_actions: Option<HashMap<String, DesktopAction>>,
 }
 
+/// macOS-only packaging configuration, under
+/// `[package.metadata.bundle.macos]`.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct OsxSettings {
-    frameworks: Option<Vec<String>>,
-    plugins: Option<Vec<String>>,
-    minimum_system_version: Option<String>,
-    url_schemes: Option<Vec<String>>,
-    info_plist_exts: Option<Vec<String>>,
-    localizations: Option<HashMap<String, HashMap<String, String>>>,
-    dmg_background: Option<PathBuf>,
+pub struct MacosSettings {
+    pub frameworks: Option<Vec<String>>,
+    pub plugins: Option<Vec<String>>,
+    pub minimum_system_version: Option<String>,
+    pub url_schemes: Option<Vec<String>>,
+    pub info_plist_exts: Option<Vec<String>>,
+    pub localizations: Option<HashMap<String, HashMap<String, String>>>,
+    pub dmg_background: Option<PathBuf>,
+    /// The executable a `.app`/DMG launches when inference cannot decide:
+    /// required when the selection has no GUI executable but several
+    /// executables.  See [`crate::bundle::entry_point`].
+    pub entrypoint: Option<String>,
+}
+
+/// DEB packaging configuration, under `[package.metadata.bundle.deb]`.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebSettings {
+    /// Extra `Depends:` entries of the generated package.
+    pub depends: Option<Vec<String>>,
+}
+
+/// AppImage packaging configuration, under
+/// `[package.metadata.bundle.appimage]`.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppImageSettings {
+    /// Path to an AppStream metainfo XML file to bundle in the AppImage.
+    pub metainfo_path: Option<String>,
+    /// SquashFS compression codec: `"gzip"` (default), `"lz4"`, `"lzo"`, or
+    /// `"none"`.
+    pub compression: Option<String>,
+    /// The executable `AppRun` points at when inference cannot decide:
+    /// required when the selection has no GUI executable but several
+    /// executables.  See [`crate::bundle::entry_point`].
+    pub entrypoint: Option<String>,
+}
+
+/// Apple code-signing configuration, under
+/// `[package.metadata.bundle.apple_signing]`.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppleSigningSettings {
+    /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
+    /// The bundle is left unsigned when this is not configured.
+    pub p12: Option<PathBuf>,
+    /// Environment variable containing the PKCS#12 certificate password.
+    pub password_env: Option<String>,
+    /// Optional entitlements plist embedded in Apple code signatures.
+    pub entitlements: Option<PathBuf>,
+    /// Enable the hardened runtime in Apple code signatures.
+    pub hardened_runtime: Option<bool>,
+    /// Optional RFC 3161 timestamp service URL for Apple code signatures.
+    pub timestamp_url: Option<String>,
+    /// Provisioning profile copied unchanged into macOS and iOS bundles.
+    pub provisioning_profile: Option<PathBuf>,
 }
 
 /// Windows Installer packaging configuration, read by both the `msi` and
@@ -354,9 +467,11 @@ pub struct ServiceSettings {
     pub display_name: Option<String>,
     /// Description of the service.
     pub description: Option<String>,
-    /// The bundled binary that hosts the service; must name the main
-    /// executable or one of `bins`.  Defaults to the main executable.
-    pub binary: Option<String>,
+    /// The bundled executable that hosts the service.  Required: it must
+    /// name one of the executables selected for this bundle (a
+    /// `[package.metadata.bundle.executables.<name>]` table, a `--bin`
+    /// target, or the implicitly selected sole binary).
+    pub binary: String,
     /// When the service starts.  Defaults to `auto`.
     pub start: Option<ServiceStartType>,
     /// The service process model.  Defaults to `ownProcess`.
@@ -639,62 +754,86 @@ struct BundleSettings {
     category: Option<AppCategory>,
     short_description: Option<String>,
     long_description: Option<String>,
-    /// Path to an AppStream metainfo XML file to bundle in the AppImage.
-    appimage_metainfo_path: Option<String>,
-    /// SquashFS compression codec: `"gzip"` (default), `"lz4"`, `"lzo"`, or `"none"`.
-    appimage_compression: Option<String>,
-    deb_depends: Option<Vec<String>>,
-    /// Linux-only packaging configuration.
-    linux: Option<LinuxSettings>,
+    /// DEB packaging configuration.
+    deb: Option<DebSettings>,
+    /// AppImage packaging configuration.
+    appimage: Option<AppImageSettings>,
     /// macOS-only packaging configuration.
-    #[serde(alias = "macos")]
-    osx: Option<OsxSettings>,
+    macos: Option<MacosSettings>,
     /// Windows Installer packaging configuration.
     msi: Option<MsiSettings>,
     /// Android-only packaging configuration.
     #[serde(default)]
     android: AndroidSettings,
-    /// Services installed by this bundle, keyed by a local identifier.  The
-    /// `msi` and `wxsmsi` formats install them as Windows services and `deb`
-    /// as systemd units.
-    services: Option<HashMap<String, ServiceSettings>>,
-    /// The executables shipped in this bundle.  The main executable is
-    /// always part of the bundle; the remaining entries are shipped next to
-    /// it.  When `--bin` is not given, the first entry is the main
-    /// executable.
-    bins: Option<Vec<String>>,
-    /// Whether an executable is a GUI application that gets its own entry
-    /// point (a `.desktop` file, Start Menu and Desktop shortcuts).  Only
-    /// honoured in a `[package.metadata.bundle.bin.<name>]` table, where it
-    /// marks that binary.  Defaults to `true` for the main executable and
-    /// `false` for the other executables in `bins`.
-    gui: Option<bool>,
-    /// Whether a GUI executable also gets a shortcut on the desktop, next
-    /// to the Start Menu entry every GUI executable receives.  Only honoured
-    /// in a `[package.metadata.bundle.bin.<name>]` table, where it marks
-    /// that binary (the package table marks the main executable).  Defaults
-    /// to `false`: not every application wants a shortcut on the desktop.
-    desktop_shortcut: Option<bool>,
-    /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
-    /// The bundle is left unsigned when this is not configured.
-    apple_signing_p12: Option<PathBuf>,
-    /// Environment variable containing the PKCS#12 certificate password.
-    apple_signing_password_env: Option<String>,
-    /// Optional RFC 3161 timestamp service URL for Apple code signatures.
-    apple_signing_timestamp_url: Option<String>,
-    /// Optional entitlements plist embedded in Apple code signatures.
-    apple_signing_entitlements: Option<PathBuf>,
-    /// Enable the hardened runtime in Apple code signatures.
-    apple_signing_hardened_runtime: Option<bool>,
-    /// Provisioning profile copied unchanged into macOS and iOS bundles.
-    apple_provisioning_profile: Option<PathBuf>,
+    /// Apple code-signing configuration.
+    apple_signing: Option<AppleSigningSettings>,
     /// Optional Authenticode configuration for `.exe` and `.msi` output.
     windows_signing: Option<WindowsSigningSettings>,
     /// Optional keyless Sigstore configuration for Linux release artifacts.
     linux_signing: Option<LinuxSigningSettings>,
-    // Bundles for other binaries/examples:
-    bin: Option<HashMap<String, BundleSettings>>,
-    example: Option<HashMap<String, BundleSettings>>,
+    /// Services installed by this bundle, keyed by a local identifier.  The
+    /// `msi` and `wxsmsi` formats install them as Windows services and `deb`
+    /// as systemd units.  Every service names its host executable with
+    /// `binary`.
+    services: Option<BTreeMap<String, ServiceSettings>>,
+    /// The executables shipped in this bundle, keyed by target name.  A
+    /// table's presence opts that target into the bundle; every table
+    /// defaults to a non-GUI executable, including the first one.  When no
+    /// table exists, a package with exactly one Cargo binary target selects
+    /// it implicitly.
+    executables: Option<BTreeMap<String, ExecutableSettings>>,
+}
+
+impl BundleSettings {
+    /// Rejects configurations that cannot be honoured, with an error naming
+    /// the offending table.
+    fn validate(&self) -> crate::Result<()> {
+        for (name, executable) in self.executables.iter().flatten() {
+            executable.validate(name)?;
+        }
+        Ok(())
+    }
+}
+
+/// One executable to ship, under `[package.metadata.bundle.executables.<name>]`.
+///
+/// This is a dedicated, non-recursive table: it cannot hold resources,
+/// signing settings, services, installer settings or further executables.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutableSettings {
+    /// Which Cargo target to build.  Defaults to `"bin"`.
+    #[serde(default)]
+    pub kind: ExecutableKind,
+    /// Whether this executable is a graphical application eligible for its
+    /// own launcher.  Defaults to `false` for every executable.
+    pub gui: Option<bool>,
+    /// Launcher/display name.
+    pub name: Option<String>,
+    /// Launcher description.
+    pub short_description: Option<String>,
+    /// Launcher category.
+    pub category: Option<AppCategory>,
+    /// Launcher icon set; overrides the bundle-wide `icon` default.
+    pub icon: Option<Vec<String>>,
+    /// Whether a GUI executable also gets a shortcut on the desktop.
+    /// Requires `gui = true` and defaults to `false`.
+    pub desktop_shortcut: Option<bool>,
+    /// Per-launcher Linux settings (`.desktop` file contents).
+    pub linux: Option<ExecutableLinuxSettings>,
+}
+
+impl ExecutableSettings {
+    fn validate(&self, name: &str) -> crate::Result<()> {
+        if self.desktop_shortcut == Some(true) && self.gui != Some(true) {
+            anyhow::bail!(
+                "`[package.metadata.bundle.executables.{name}]` sets \
+                 `desktop_shortcut = true` on a non-GUI executable; \
+                 `desktop_shortcut` requires `gui = true`"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -706,17 +845,12 @@ pub struct Settings {
     targets: Vec<(String, TargetInfo)>,
     features: Option<String>,
     project_out_directory: PathBuf,
-    build_artifact: BuildArtifact,
     profile: String,
     all_features: bool,
     no_default_features: bool,
     prebuilt_binary: bool,
-    binary_path: PathBuf,
-    /// Per-target binaries that `lipo` combines into `binary_path` when more
-    /// than one target triple was requested; empty otherwise.
-    universal_input_binary_paths: Vec<PathBuf>,
-    binary_name: String,
-    /// The executables shipped in this bundle, main executable first.
+    /// The executables shipped in this bundle, in deterministic target-name
+    /// order.  No member has any special status.
     executables: Vec<Executable>,
     bundle_settings: BundleSettings,
     /// Cargo metadata may create this probe file even for a Go-only bundle.
@@ -727,8 +861,10 @@ pub struct Settings {
 /// An executable shipped in a bundle.
 #[derive(Clone, Debug)]
 pub struct Executable {
-    /// The `[[bin]]` target name, without an extension.
+    /// The Cargo target name, without an extension.
     name: String,
+    /// Which Cargo target kind this executable is built from.
+    kind: ExecutableKind,
     /// The file name of the built executable, including `.exe` for Windows
     /// package types.
     file_name: String,
@@ -740,24 +876,32 @@ pub struct Executable {
     /// Per-target inputs that `lipo` combines into `path` when several
     /// target triples were requested; empty otherwise.
     universal_input_paths: Vec<PathBuf>,
-    /// Whether this executable gets its own application entry point.
+    /// Whether this executable is a graphical application eligible for its
+    /// own launcher.
     gui: bool,
     /// Whether this executable also gets a shortcut on the desktop.
     desktop_shortcut: bool,
-    /// Application name from `[package.metadata.bundle.bin.<name>]`.
+    /// Launcher name from `[package.metadata.bundle.executables.<name>]`.
     display_name: Option<String>,
-    /// Short description from `[package.metadata.bundle.bin.<name>]`.
+    /// Launcher description from `[package.metadata.bundle.executables.<name>]`.
     description: Option<String>,
-    /// Category from `[package.metadata.bundle.bin.<name>]`.
+    /// Category from `[package.metadata.bundle.executables.<name>]`.
     category: Option<AppCategory>,
-    /// Icons from `[package.metadata.bundle.bin.<name>]`.
+    /// Icons from `[package.metadata.bundle.executables.<name>]`.
     icon: Option<Vec<String>>,
+    /// Per-launcher Linux `.desktop` settings.
+    linux: Option<ExecutableLinuxSettings>,
 }
 
 impl Executable {
-    /// The `[[bin]]` target name, without an extension.
+    /// The Cargo target name, without an extension.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Which Cargo target kind this executable is built from.
+    pub fn kind(&self) -> ExecutableKind {
+        self.kind
     }
 
     /// The file name of the built executable, including `.exe` for Windows
@@ -805,7 +949,7 @@ impl Executable {
         self.gui && self.desktop_shortcut
     }
 
-    /// The application name shown for this executable, if configured.
+    /// The launcher name shown for this executable, if configured.
     pub fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
     }
@@ -815,7 +959,7 @@ impl Executable {
         self.description.as_deref()
     }
 
-    /// The application category of this executable, if configured.
+    /// The launcher category of this executable, if configured.
     pub fn category(&self) -> Option<AppCategory> {
         self.category
     }
@@ -823,6 +967,51 @@ impl Executable {
     /// The icon globs of this executable, if it configures its own.
     pub fn icon(&self) -> Option<&[String]> {
         self.icon.as_deref()
+    }
+
+    /// MIME types this executable's `.desktop` file declares.
+    pub fn linux_mime_types(&self) -> &[String] {
+        self.linux
+            .as_ref()
+            .and_then(|linux| linux.mime_types.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// Whether this executable's `.desktop` file runs in a terminal.
+    pub fn linux_use_terminal(&self) -> bool {
+        self.linux
+            .as_ref()
+            .and_then(|linux| linux.use_terminal)
+            .unwrap_or(false)
+    }
+
+    /// Extra `Exec=` arguments of this executable's `.desktop` file.
+    pub fn linux_exec_args(&self) -> Option<&str> {
+        self.linux
+            .as_ref()
+            .and_then(|linux| linux.exec_args.as_deref())
+    }
+
+    /// `StartupWMClass` of this executable's `.desktop` file.
+    pub fn linux_startup_wm_class(&self) -> Option<&str> {
+        self.linux
+            .as_ref()
+            .and_then(|linux| linux.startup_wm_class.as_deref())
+    }
+
+    /// Desktop actions of this executable's `.desktop` file.
+    pub fn linux_desktop_actions(&self) -> Option<&HashMap<String, DesktopAction>> {
+        self.linux
+            .as_ref()
+            .and_then(|linux| linux.desktop_actions.as_ref())
+    }
+
+    /// Localizations of this executable's `.desktop` file.
+    pub fn linux_localizations(&self) -> Option<LinuxDesktopLocalizations<'_>> {
+        self.linux
+            .as_ref()
+            .and_then(|linux| linux.localizations.as_ref())
+            .map(LinuxDesktopLocalizations::new)
     }
 }
 
@@ -882,23 +1071,24 @@ impl Settings {
         let cargo_settings = load_metadata(&current_dir)?;
         let package = Settings::find_bundle_package(cli.package.as_deref(), &cargo_settings)?;
         let bundle_settings = Settings::bundle_settings_of_package(package)?;
-        // `bins` and `--bin` (which may be repeated) decide which executables
-        // ship in the bundle.  The main executable is the first `--bin`
-        // entry, else the first `bins` entry, else the package's default
-        // `[[bin]]` target.
-        let main_bundle_settings = bundle_settings.clone();
-        let manifest_bins = main_bundle_settings.bins.clone().unwrap_or_default();
-        let entry_from_bins =
-            cli.bin.is_empty() && cli.example.is_none() && !manifest_bins.is_empty();
-        let build_artifact = if let Some(bin) = cli.bin.first() {
-            BuildArtifact::Bin(bin.clone())
-        } else if let Some(example) = cli.example.as_deref() {
-            BuildArtifact::Example(example.to_string())
-        } else if let Some(first) = manifest_bins.first() {
-            BuildArtifact::Bin(first.clone())
-        } else {
-            BuildArtifact::Main
-        };
+        // The identifier names the product, not an executable, and every
+        // format derives identity from it, so a bundle without one cannot be
+        // built at all.
+        if bundle_settings
+            .identifier
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            anyhow::bail!(
+                "Package '{}' has no bundle identifier; set a nonempty `identifier` in \
+                 `[package.metadata.bundle]`",
+                package.name,
+            );
+        }
+        // The manifest's executable tables, the CLI target flags, or the
+        // package's sole binary decide which executables ship in the bundle.
+        // Every selected executable is an equal peer: neither declaration
+        // order nor CLI argument order carries any meaning.
         let workspace_dir = Settings::get_workspace_dir(current_dir.clone());
         // With multiple targets the per-target binaries are combined into a
         // universal binary living under its own `universal` directory.
@@ -907,48 +1097,7 @@ impl Settings {
             [(triple, _)] => Some(triple.as_str()),
             _ => Some("universal"),
         };
-        let target_dir =
-            Settings::get_target_dir(&workspace_dir, target_dir_name, &profile, &build_artifact);
-        let (bundle_settings, mut binary_name) = match &build_artifact {
-            BuildArtifact::Main => {
-                if let Some(target) = package
-                    .targets
-                    .iter()
-                    .find(|target| target.kind.contains(&TargetKind::Bin))
-                {
-                    (bundle_settings, target.name.clone())
-                } else {
-                    anyhow::bail!("No `bin` target is found in package '{}'", package.name)
-                }
-            }
-            BuildArtifact::Bin(name) => (
-                match main_bundle_settings
-                    .bin
-                    .as_ref()
-                    .and_then(|bins| bins.get(name))
-                {
-                    Some(settings) => Settings::merge_bundle_settings(
-                        main_bundle_settings.clone(),
-                        settings.clone(),
-                    )?,
-                    // A binary chosen from `bins` falls back to the package's
-                    // main settings table without warning.
-                    None if entry_from_bins => main_bundle_settings.clone(),
-                    None => Settings::merge_bundle_settings(
-                        main_bundle_settings.clone(),
-                        bundle_settings_from_table(&main_bundle_settings.bin, "bin", name)?,
-                    )?,
-                },
-                name.clone(),
-            ),
-            BuildArtifact::Example(name) => (
-                Settings::merge_bundle_settings(
-                    main_bundle_settings.clone(),
-                    bundle_settings_from_table(&main_bundle_settings.example, "example", name)?,
-                )?,
-                name.clone(),
-            ),
-        };
+        let target_dir = Settings::target_dir(&workspace_dir, target_dir_name, &profile);
         // The shipped executables carry the suffix of the OS they are built
         // for.  Resolve the formats the way `package_types()` does: without
         // `--format` the target OS's defaults apply, so a plain `cargo bundle`
@@ -972,9 +1121,22 @@ impl Settings {
         } else {
             ""
         };
-        binary_name += binary_extension;
+        let selection = Settings::select_targets(package, &bundle_settings, cli)?;
+        if cli.binary_path.is_some() && selection.len() != 1 {
+            let names = selection
+                .iter()
+                .map(|(name, _kind)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "`--binary-path` supplies one prebuilt executable, but {} executables are \
+                 selected for this bundle: {names}.  Bundle a single executable at a time \
+                 (for example with `--bin <name>`) or drop `--binary-path`.",
+                selection.len(),
+            );
+        }
         let prebuilt_binary = cli.binary_path.is_some();
-        let binary_path = if let Some(path) = &cli.binary_path {
+        let prebuilt_path = if let Some(path) = &cli.binary_path {
             let path = if path.is_absolute() {
                 path.clone()
             } else {
@@ -986,132 +1148,83 @@ impl Settings {
             if !metadata.is_file() {
                 anyhow::bail!("Prebuilt binary path is not a file: {path:?}");
             }
-            path
+            Some(path)
         } else {
-            target_dir.join(&binary_name)
+            None
         };
-        let universal_input_binary_paths = if !prebuilt_binary && targets.len() > 1 {
-            targets
+
+        // Every selected executable, in deterministic target-name order.
+        // Each carries its own target kind, source path, output path and
+        // universal-binary inputs; none of them is special.
+        let mut executables = Vec::<Executable>::with_capacity(selection.len());
+        let mut outputs = BTreeSet::<PathBuf>::new();
+        for (name, kind) in selection {
+            let table = bundle_settings
+                .executables
+                .as_ref()
+                .and_then(|tables| tables.get(&name));
+            let target = package
+                .targets
                 .iter()
-                .map(|(triple, _)| {
-                    Settings::get_target_dir(
-                        &workspace_dir,
-                        Some(triple),
-                        &profile,
-                        &build_artifact,
+                .find(|target| target.name == name && target.kind.contains(&kind.target_kind()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Package '{}' has no `{}` target named `{name}`; check the `kind` of \
+                         `[package.metadata.bundle.executables.{name}]` or the name passed to \
+                         `--bin`/`--example`",
+                        package.name,
+                        kind.as_str(),
                     )
-                    .join(&binary_name)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // Every executable shipped in the bundle: the main executable first,
-        // then the remaining `bins` and `--bin` entries.  Non-main executables
-        // are built into the plain target directory (examples get their own
-        // subdirectory) and are combined with `lipo` when several target
-        // triples were requested.
-        let bin_dir = Settings::get_target_dir(
-            &workspace_dir,
-            target_dir_name,
-            &profile,
-            &BuildArtifact::Main,
-        );
-        let mut executable_names = vec![match &build_artifact {
-            BuildArtifact::Bin(name) | BuildArtifact::Example(name) => name.clone(),
-            BuildArtifact::Main => binary_name
-                .strip_suffix(binary_extension)
-                .unwrap_or(&binary_name)
-                .to_string(),
-        }];
-        for name in manifest_bins.iter().chain(cli.bin.iter()) {
-            if !executable_names.contains(name) {
-                executable_names.push(name.clone());
-            }
-        }
-        let mut executables = Vec::<Executable>::with_capacity(executable_names.len());
-        for (index, name) in executable_names.into_iter().enumerate() {
+                })?;
             let file_name = format!("{name}{binary_extension}");
-            let (path, universal_input_paths) = if index == 0 {
-                (binary_path.clone(), universal_input_binary_paths.clone())
+            let output_dir = |target_dir: &Path| {
+                if kind == ExecutableKind::Example {
+                    target_dir.join("examples")
+                } else {
+                    target_dir.to_path_buf()
+                }
+            };
+            let (path, universal_input_paths) = if let Some(prebuilt_path) = &prebuilt_path {
+                (prebuilt_path.clone(), Vec::new())
             } else {
-                let inputs = if !prebuilt_binary && targets.len() > 1 {
+                let path = output_dir(&target_dir).join(&file_name);
+                if !outputs.insert(path.clone()) {
+                    anyhow::bail!(
+                        "Two selected executables would write the same output file \
+                         `{}`; rename one of the targets",
+                        path.display(),
+                    );
+                }
+                let inputs = if targets.len() > 1 {
                     targets
                         .iter()
                         .map(|(triple, _)| {
-                            Settings::get_target_dir(
-                                &workspace_dir,
-                                Some(triple),
-                                &profile,
-                                &BuildArtifact::Main,
-                            )
-                            .join(&file_name)
+                            let triple_dir =
+                                Settings::target_dir(&workspace_dir, Some(triple), &profile);
+                            output_dir(&triple_dir).join(&file_name)
                         })
                         .collect()
                 } else {
                     Vec::new()
                 };
-                (bin_dir.join(&file_name), inputs)
+                (path, inputs)
             };
-            // The main executable takes its metadata from the selected bundle
-            // settings; the others from their `[bin.<name>]` table.
-            let per_bin = if index == 0 {
-                None
-            } else {
-                main_bundle_settings
-                    .bin
-                    .as_ref()
-                    .and_then(|bins| bins.get(&name))
-            };
-            let (gui, desktop_shortcut, display_name, description, category, icon) = if index == 0 {
-                (
-                    bundle_settings.gui.unwrap_or(true),
-                    bundle_settings.desktop_shortcut.unwrap_or(false),
-                    Some(
-                        bundle_settings
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| package.name.to_string()),
-                    ),
-                    Some(
-                        bundle_settings
-                            .short_description
-                            .clone()
-                            .or_else(|| package.description.clone())
-                            .unwrap_or_default(),
-                    ),
-                    bundle_settings.category,
-                    bundle_settings.icon.clone(),
-                )
-            } else {
-                (
-                    per_bin.and_then(|settings| settings.gui).unwrap_or(false),
-                    per_bin
-                        .and_then(|settings| settings.desktop_shortcut)
-                        .unwrap_or(false),
-                    per_bin.and_then(|settings| settings.name.clone()),
-                    per_bin.and_then(|settings| settings.short_description.clone()),
-                    per_bin.and_then(|settings| settings.category),
-                    per_bin.and_then(|settings| settings.icon.clone()),
-                )
-            };
-            let source_path = package
-                .targets
-                .iter()
-                .find(|target| target.name == name)
-                .map(|target| target.src_path.as_std_path().to_path_buf());
             executables.push(Executable {
-                name,
+                name: name.clone(),
+                kind,
                 file_name,
                 path,
-                source_path,
+                source_path: Some(target.src_path.as_std_path().to_path_buf()),
                 universal_input_paths,
-                gui,
-                desktop_shortcut,
-                display_name,
-                description,
-                category,
-                icon,
+                gui: table.and_then(|table| table.gui).unwrap_or(false),
+                desktop_shortcut: table
+                    .and_then(|table| table.desktop_shortcut)
+                    .unwrap_or(false),
+                display_name: table.and_then(|table| table.name.clone()),
+                description: table.and_then(|table| table.short_description.clone()),
+                category: table.and_then(|table| table.category),
+                icon: table.and_then(|table| table.icon.clone()),
+                linux: table.and_then(|table| table.linux.clone()),
             });
         }
         let settings = Settings {
@@ -1119,20 +1232,19 @@ impl Settings {
             package_type,
             targets,
             features,
-            build_artifact,
             profile,
             all_features,
             no_default_features,
             prebuilt_binary,
             project_out_directory: target_dir,
-            binary_path,
-            universal_input_binary_paths,
-            binary_name,
             executables,
             bundle_settings,
             rustc_info_path,
             rustc_info_preexisting,
         };
+        // An impossible format/selection combination fails here, before any
+        // compiler runs or any file is copied.
+        super::validate_format_selection(&settings, &package_types)?;
         Ok(settings)
     }
 
@@ -1150,11 +1262,10 @@ impl Settings {
         This function determines where 'target' dir is and suffixes it with 'release' or 'debug'
         to determine where the compiled binary will be located.
     */
-    fn get_target_dir(
+    fn target_dir(
         project_root_dir: &Path,
         target_dir_name: Option<&str>,
         profile: &str,
-        build_artifact: &BuildArtifact,
     ) -> PathBuf {
         let mut cargo = std::process::Command::new(
             std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")),
@@ -1173,9 +1284,6 @@ impl Settings {
             path.push(name);
         }
         path.push(if profile == "dev" { "debug" } else { profile });
-        if let &BuildArtifact::Example(_) = build_artifact {
-            path.push("examples");
-        }
         path
     }
 
@@ -1221,37 +1329,123 @@ impl Settings {
         }
     }
 
-    /// Overlay a per-artifact settings table (bin/example) on top of the
-    /// package-level table, so keys like `resources` or `icon` defined
-    /// once for the package apply to every artifact unless overridden.
-    fn merge_bundle_settings(
-        base: BundleSettings,
-        overlay: BundleSettings,
-    ) -> crate::Result<BundleSettings> {
-        let mut merged = serde_json::to_value(base)?;
-        let overlay = serde_json::to_value(overlay)?;
-        if let serde_json::Value::Object(base_map) = &mut merged
-            && let serde_json::Value::Object(overlay_map) = overlay
-        {
-            for (key, value) in overlay_map {
-                // `null` means "not set in the overlay": keep the base.
-                if !value.is_null() {
-                    base_map.insert(key, value);
+    /// Resolves the executables this bundle ships as a deterministic set of
+    /// (target name, target kind) pairs.
+    ///
+    /// The manifest's `executables.<name>` tables win when they exist;
+    /// otherwise the package's sole binary is selected implicitly.  The CLI
+    /// flags `--bin` (repeatable) and `--example` override the manifest, but
+    /// never make one member of the selection primary.
+    fn select_targets(
+        package: &Package,
+        bundle_settings: &BundleSettings,
+        cli: &crate::Cli,
+    ) -> crate::Result<Vec<(String, ExecutableKind)>> {
+        let is_bin = |name: &str| {
+            package
+                .targets
+                .iter()
+                .any(|target| target.name == name && target.kind.contains(&TargetKind::Bin))
+        };
+        let is_example = |name: &str| {
+            package
+                .targets
+                .iter()
+                .any(|target| target.name == name && target.kind.contains(&TargetKind::Example))
+        };
+
+        let mut selection = BTreeSet::<(String, ExecutableKind)>::new();
+        if !cli.bin.is_empty() {
+            // Repeated `--bin` selects exactly that set of binary targets;
+            // repeating a name changes nothing, and the order of the flags
+            // carries no meaning.
+            for name in &cli.bin {
+                if !is_bin(name) {
+                    anyhow::bail!(
+                        "`--bin {name}` does not name a binary target of package '{}'",
+                        package.name,
+                    );
                 }
+                selection.insert((name.clone(), ExecutableKind::Bin));
+            }
+        } else if let Some(name) = cli.example.as_deref() {
+            if !is_example(name) {
+                anyhow::bail!(
+                    "`--example {name}` does not name an example target of package '{}'",
+                    package.name,
+                );
+            }
+            selection.insert((name.to_string(), ExecutableKind::Example));
+        } else if bundle_settings
+            .executables
+            .as_ref()
+            .is_some_and(|tables| !tables.is_empty())
+        {
+            let tables = bundle_settings
+                .executables
+                .as_ref()
+                .expect("checked just above");
+            for (name, table) in tables {
+                let known = match table.kind {
+                    ExecutableKind::Bin => is_bin(name),
+                    ExecutableKind::Example => is_example(name),
+                };
+                if !known {
+                    anyhow::bail!(
+                        "`[package.metadata.bundle.executables.{name}]` does not match a `{}` \
+                         target of package '{}'",
+                        table.kind.as_str(),
+                        package.name,
+                    );
+                }
+                selection.insert((name.clone(), table.kind));
+            }
+        } else {
+            let binaries = package
+                .targets
+                .iter()
+                .filter(|target| target.kind.contains(&TargetKind::Bin))
+                .map(|target| target.name.as_str())
+                .collect::<Vec<_>>();
+            match binaries.as_slice() {
+                [only] => {
+                    selection.insert((only.to_string(), ExecutableKind::Bin));
+                }
+                [] => anyhow::bail!(
+                    "Package '{}' has no binary target to bundle; add a `[[bin]]` target or \
+                     list the executables in `[package.metadata.bundle.executables.<name>]`",
+                    package.name,
+                ),
+                several => anyhow::bail!(
+                    "Package '{}' has {} binary targets ({}) and no \
+                     `[package.metadata.bundle.executables.<name>]` tables; list the \
+                     executables that should ship",
+                    package.name,
+                    several.len(),
+                    several.join(", "),
+                ),
             }
         }
-        Ok(serde_json::from_value(merged)?)
+        Ok(selection.into_iter().collect())
     }
 
     fn bundle_settings_of_package(package: &Package) -> crate::Result<BundleSettings> {
-        if let Some(bundle) = package.metadata.get("bundle") {
-            return Ok(serde_json::from_value::<BundleSettings>(bundle.clone())?);
-        }
-        print_warning(&format!(
-            "No [package.metadata.bundle] section in package \"{}\"",
-            package.name
-        ))?;
-        Ok(BundleSettings::default())
+        let bundle_settings = if let Some(bundle) = package.metadata.get("bundle") {
+            serde_json::from_value::<BundleSettings>(bundle.clone()).with_context(|| {
+                format!(
+                    "Invalid `[package.metadata.bundle]` table of package '{}'",
+                    package.name
+                )
+            })?
+        } else {
+            print_warning(&format!(
+                "No [package.metadata.bundle] section in package \"{}\"",
+                package.name
+            ))?;
+            BundleSettings::default()
+        };
+        bundle_settings.validate()?;
+        Ok(bundle_settings)
     }
 
     /// Returns the directory where the bundle should be placed.
@@ -1269,14 +1463,30 @@ impl Settings {
         }
     }
 
-    /// Returns the file name of the binary being bundled.
-    pub fn binary_name(&self) -> &str {
-        &self.binary_name
+    /// The only selected executable.
+    ///
+    /// Backends with a genuine single-target requirement (the iOS/Android
+    /// bundles and the bare Windows executable) use this; it fails for any
+    /// other selection size instead of silently picking one.
+    pub fn single_executable(&self) -> crate::Result<&Executable> {
+        match self.executables.as_slice() {
+            [only] => Ok(only),
+            _ => anyhow::bail!(
+                "this format packages exactly one executable, but {} are selected for this \
+                 bundle: {}",
+                self.executables.len(),
+                self.executable_names().join(", "),
+            ),
+        }
     }
 
-    /// Returns the path to the binary being bundled.
-    pub fn binary_path(&self) -> &Path {
-        &self.binary_path
+    /// The target names of the selected executables, in the deterministic
+    /// order they are stored in.
+    pub fn executable_names(&self) -> Vec<&str> {
+        self.executables
+            .iter()
+            .map(|executable| executable.name())
+            .collect()
     }
 
     /// Whether the executable was supplied with `--binary-path` rather than
@@ -1321,13 +1531,8 @@ impl Settings {
         self.targets.iter().map(|(triple, _)| triple.as_str())
     }
 
-    /// The per-target binaries that must be combined with `lipo` into
-    /// `binary_path`; empty unless more than one target was requested.
-    pub fn universal_input_binary_paths(&self) -> &[PathBuf] {
-        &self.universal_input_binary_paths
-    }
-
-    /// The executables shipped in this bundle, main executable first.
+    /// The executables shipped in this bundle, in deterministic target-name
+    /// order.  No member has any special status.
     pub fn executables(&self) -> &[Executable] {
         &self.executables
     }
@@ -1344,34 +1549,29 @@ impl Settings {
     /// Services installed by this bundle, keyed by a local identifier.  The
     /// `msi` and `wxsmsi` formats install them as Windows services, `deb` as
     /// systemd units.
-    pub fn services(&self) -> Option<&HashMap<String, ServiceSettings>> {
+    pub fn services(&self) -> Option<&BTreeMap<String, ServiceSettings>> {
         self.bundle_settings.services.as_ref()
     }
 
     /// The file name (including `.exe` for Windows package types) of the
-    /// bundled executable that hosts `service`.
+    /// selected executable that hosts `service`.
+    ///
+    /// `binary` is required and must name a selected executable; there is no
+    /// fallback to another executable.
     pub fn service_executable(&self, service: &ServiceSettings) -> crate::Result<String> {
-        let Some(binary) = service.binary.as_deref() else {
-            return Ok(self.binary_name.clone());
-        };
-        let primary = self
-            .binary_name
-            .strip_suffix(".exe")
-            .unwrap_or(&self.binary_name);
-        if binary == primary || binary == self.binary_name {
-            return Ok(self.binary_name.clone());
-        }
-        if let Some(additional) = self
-            .executables
+        let binary = service.binary.as_str();
+        self.executables
             .iter()
-            .find(|candidate| candidate.name == binary || candidate.file_name == binary)
-        {
-            return Ok(additional.file_name.clone());
-        }
-        anyhow::bail!(
-            "The service binary `{binary}` is not part of this bundle; add it with \
-             `bins = [\"{binary}\"]`"
-        );
+            .find(|candidate| candidate.name() == binary || candidate.file_name() == binary)
+            .map(|candidate| candidate.file_name().to_string())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The service binary `{binary}` is not one of the executables selected for \
+                     this bundle ({}); add a `[package.metadata.bundle.executables.{binary}]` \
+                     table or select it with `--bin {binary}`",
+                    self.executable_names().join(", "),
+                )
+            })
     }
 
     pub fn features(&self) -> Option<&str> {
@@ -1379,11 +1579,6 @@ impl Settings {
             Some(ref features) => Some(features.as_str()),
             None => None,
         }
-    }
-
-    /// Returns the artifact that is being bundled.
-    pub fn build_artifact(&self) -> &BuildArtifact {
-        &self.build_artifact
     }
 
     /// Returns `release`, 'dev` or other profile.
@@ -1412,18 +1607,13 @@ impl Settings {
             .unwrap_or(&self.package.name)
     }
 
-    pub fn bundle_identifier(&self) -> Cow<'_, str> {
-        if let Some(identifier) = &self.bundle_settings.identifier {
-            identifier.into()
-        } else {
-            match &self.build_artifact {
-                BuildArtifact::Main => "".into(),
-                BuildArtifact::Bin(name) => format!("{name}.{}", self.package.name).into(),
-                BuildArtifact::Example(name) => {
-                    format!("{name}.example.{}", self.package.name).into()
-                }
-            }
-        }
+    /// The product identifier.  It is required, so it never depends on a
+    /// selected executable.
+    pub fn bundle_identifier(&self) -> &str {
+        self.bundle_settings
+            .identifier
+            .as_deref()
+            .expect("a nonempty bundle identifier is required when settings are read")
     }
 
     /// Returns an iterator over the icon files to be used for this bundle.
@@ -1555,99 +1745,79 @@ impl Settings {
         }
     }
 
+    /// Extra `Depends:` entries from `[package.metadata.bundle.deb]`.
     pub fn debian_dependencies(&self) -> &[String] {
-        match self.bundle_settings.deb_depends {
-            Some(ref dependencies) => dependencies.as_slice(),
-            None => &[],
-        }
-    }
-
-    pub fn linux_mime_types(&self) -> &[String] {
         self.bundle_settings
-            .linux
+            .deb
             .as_ref()
-            .and_then(|linux| linux.mime_types.as_deref())
+            .and_then(|deb| deb.depends.as_deref())
             .unwrap_or_default()
-    }
-
-    pub fn linux_use_terminal(&self) -> Option<bool> {
-        self.bundle_settings
-            .linux
-            .as_ref()
-            .and_then(|linux| linux.use_terminal)
-    }
-
-    pub fn linux_exec_args(&self) -> Option<&str> {
-        self.bundle_settings
-            .linux
-            .as_ref()
-            .and_then(|linux| linux.exec_args.as_deref())
     }
 
     /// Path to an AppStream metainfo XML to bundle in the AppImage.
     pub fn appimage_metainfo_path(&self) -> Option<&str> {
-        self.bundle_settings.appimage_metainfo_path.as_deref()
+        self.bundle_settings
+            .appimage
+            .as_ref()
+            .and_then(|appimage| appimage.metainfo_path.as_deref())
     }
 
     /// SquashFS compression codec: `"gzip"` (default), `"lz4"`, `"lzo"`, or `"none"`.
     pub fn appimage_compression(&self) -> Option<&str> {
-        self.bundle_settings.appimage_compression.as_deref()
+        self.bundle_settings
+            .appimage
+            .as_ref()
+            .and_then(|appimage| appimage.compression.as_deref())
     }
 
-    /// `StartupWMClass` for the `.desktop` entry.
-    pub fn linux_startup_wm_class(&self) -> Option<&str> {
+    /// The `entrypoint` configured in `[package.metadata.bundle.appimage]`,
+    /// which names the executable `AppRun` points at when inference cannot
+    /// decide (see [`crate::bundle::entry_point`]).
+    pub fn appimage_entrypoint(&self) -> Option<&str> {
         self.bundle_settings
-            .linux
+            .appimage
             .as_ref()
-            .and_then(|linux| linux.startup_wm_class.as_deref())
+            .and_then(|appimage| appimage.entrypoint.as_deref())
     }
 
-    /// Desktop actions to emit as `[Desktop Action <id>]` groups.
-    pub fn linux_desktop_actions(&self) -> Option<&HashMap<String, DesktopAction>> {
+    pub fn macos_frameworks(&self) -> &[String] {
         self.bundle_settings
-            .linux
+            .macos
             .as_ref()
-            .and_then(|linux| linux.desktop_actions.as_ref())
-    }
-
-    pub fn osx_frameworks(&self) -> &[String] {
-        self.bundle_settings
-            .osx
-            .as_ref()
-            .and_then(|osx| osx.frameworks.as_deref())
+            .and_then(|macos| macos.frameworks.as_deref())
             .unwrap_or_default()
     }
 
-    pub fn osx_plugins(&self) -> &[String] {
+    pub fn macos_plugins(&self) -> &[String] {
         self.bundle_settings
-            .osx
+            .macos
             .as_ref()
-            .and_then(|osx| osx.plugins.as_deref())
+            .and_then(|macos| macos.plugins.as_deref())
             .unwrap_or_default()
     }
 
-    pub fn osx_minimum_system_version(&self) -> Option<&str> {
+    pub fn macos_minimum_system_version(&self) -> Option<&str> {
         self.bundle_settings
-            .osx
+            .macos
             .as_ref()
-            .and_then(|osx| osx.minimum_system_version.as_deref())
+            .and_then(|macos| macos.minimum_system_version.as_deref())
     }
 
-    pub fn osx_url_schemes(&self) -> &[String] {
+    pub fn macos_url_schemes(&self) -> &[String] {
         self.bundle_settings
-            .osx
+            .macos
             .as_ref()
-            .and_then(|osx| osx.url_schemes.as_deref())
+            .and_then(|macos| macos.url_schemes.as_deref())
             .unwrap_or_default()
     }
 
     /// Returns an iterator over the plist files for this bundle
-    pub fn osx_info_plist_exts(&self) -> ResourcePaths<'_> {
+    pub fn macos_info_plist_exts(&self) -> ResourcePaths<'_> {
         ResourcePaths::new(
             self.bundle_settings
-                .osx
+                .macos
                 .as_ref()
-                .and_then(|osx| osx.info_plist_exts.as_deref())
+                .and_then(|macos| macos.info_plist_exts.as_deref())
                 .unwrap_or_default(),
             false,
         )
@@ -1656,36 +1826,33 @@ impl Settings {
     /// macOS localizations as an [`OsxLocalizations`] wrapper.
     ///
     /// Writes `*.lproj/InfoPlist.strings` under the Resources directory.
-    pub fn osx_localizations(&self) -> Option<OsxLocalizations<'_>> {
+    pub fn macos_localizations(&self) -> Option<OsxLocalizations<'_>> {
         self.bundle_settings
-            .osx
+            .macos
             .as_ref()
-            .and_then(|osx| osx.localizations.as_ref())
+            .and_then(|macos| macos.localizations.as_ref())
             .map(OsxLocalizations::new)
-    }
-
-    /// Linux desktop localizations as a [`LinuxDesktopLocalizations`] wrapper.
-    ///
-    /// Keys are inlined into the `.desktop` file as `Name[locale]=…` etc.
-    /// Unlocalized `Name` / `Comment` still come from
-    /// [`bundle_name`](Self::bundle_name) / [`short_description`](Self::short_description).
-    pub fn linux_localizations(&self) -> Option<LinuxDesktopLocalizations<'_>> {
-        self.bundle_settings
-            .linux
-            .as_ref()
-            .and_then(|linux| linux.localizations.as_ref())
-            .map(LinuxDesktopLocalizations::new)
     }
 
     /// An SVG that becomes the Finder window background of the DMG. It must
     /// contain elements with ids `app` and `applications`, whose centers
     /// become the icon positions.
     #[cfg(unix)]
-    pub fn osx_dmg_background(&self) -> Option<&Path> {
+    pub fn macos_dmg_background(&self) -> Option<&Path> {
         self.bundle_settings
-            .osx
+            .macos
             .as_ref()
-            .and_then(|osx| osx.dmg_background.as_deref())
+            .and_then(|macos| macos.dmg_background.as_deref())
+    }
+
+    /// The `entrypoint` configured in `[package.metadata.bundle.macos]`,
+    /// which names the executable a `.app` launches when inference cannot
+    /// decide (see [`crate::bundle::entry_point`]).
+    pub fn macos_entrypoint(&self) -> Option<&str> {
+        self.bundle_settings
+            .macos
+            .as_ref()
+            .and_then(|macos| macos.entrypoint.as_deref())
     }
 
     /// Android-only packaging configuration.
@@ -1724,34 +1891,44 @@ impl Settings {
 
     /// PKCS#12 certificate used by the pure-Rust Apple signing backend.
     pub fn apple_signing_p12(&self) -> Option<&Path> {
-        self.bundle_settings.apple_signing_p12.as_deref()
+        self.apple_signing()
+            .and_then(|signing| signing.p12.as_deref())
     }
 
     /// Environment variable containing the Apple PKCS#12 certificate password.
     pub fn apple_signing_password_env(&self) -> Option<&str> {
-        self.bundle_settings.apple_signing_password_env.as_deref()
+        self.apple_signing()
+            .and_then(|signing| signing.password_env.as_deref())
     }
 
     /// Optional RFC 3161 timestamp service URL for Apple code signatures.
     pub fn apple_signing_timestamp_url(&self) -> Option<&str> {
-        self.bundle_settings.apple_signing_timestamp_url.as_deref()
+        self.apple_signing()
+            .and_then(|signing| signing.timestamp_url.as_deref())
     }
 
     /// Entitlements plist embedded in Apple code signatures.
     pub fn apple_signing_entitlements(&self) -> Option<&Path> {
-        self.bundle_settings.apple_signing_entitlements.as_deref()
+        self.apple_signing()
+            .and_then(|signing| signing.entitlements.as_deref())
     }
 
     /// Whether to enable the hardened runtime during Apple code signing.
     pub fn apple_signing_hardened_runtime(&self) -> bool {
-        self.bundle_settings
-            .apple_signing_hardened_runtime
+        self.apple_signing()
+            .and_then(|signing| signing.hardened_runtime)
             .unwrap_or(false)
     }
 
     /// Provisioning profile embedded in macOS and iOS bundles before signing.
-    pub fn apple_provisioning_profile(&self) -> Option<&Path> {
-        self.bundle_settings.apple_provisioning_profile.as_deref()
+    pub fn apple_signing_provisioning_profile(&self) -> Option<&Path> {
+        self.apple_signing()
+            .and_then(|signing| signing.provisioning_profile.as_deref())
+    }
+
+    /// The `[package.metadata.bundle.apple_signing]` table.
+    pub fn apple_signing(&self) -> Option<&AppleSigningSettings> {
+        self.bundle_settings.apple_signing.as_ref()
     }
 
     /// Authenticode configuration, when Windows signing has been requested.
@@ -1773,21 +1950,6 @@ impl Drop for Settings {
         if self.uses_go_compiler() && !self.uses_rust_compiler() && !self.rustc_info_preexisting {
             let _ = std::fs::remove_file(&self.rustc_info_path);
         }
-    }
-}
-
-fn bundle_settings_from_table(
-    opt_map: &Option<HashMap<String, BundleSettings>>,
-    map_name: &str,
-    bundle_name: &str,
-) -> crate::Result<BundleSettings> {
-    if let Some(bundle_settings) = opt_map.as_ref().and_then(|map| map.get(bundle_name)) {
-        Ok(bundle_settings.clone())
-    } else {
-        print_warning(&format!(
-            "No [package.metadata.bundle.{map_name}.{bundle_name}] section in Cargo.toml"
-        ))?;
-        Ok(BundleSettings::default())
     }
 }
 
@@ -1862,12 +2024,71 @@ impl Iterator for ResourcePaths<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AppCategory, BundleSettings, ServiceErrorControl, ServiceKind, ServiceSettings,
-        ServiceStartType,
-    };
+    use super::*;
     use crate::bundle::localization::DesktopKeywords;
-    use std::path::PathBuf;
+    use clap::Parser;
+    use std::path::Path;
+
+    /// Writes a standalone package carrying the given binary and example
+    /// targets, plus `bundle` as its `[package.metadata.bundle]` table.
+    fn write_package(dir: &Path, bins: &[&str], examples: &[&str], bundle: &str) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"peer\"\nversion = \"1.2.3\"\nedition = \"2021\"\n\n[workspace]\n",
+        );
+        if bins.is_empty() && examples.is_empty() {
+            // No explicit target: cargo discovers the sole binary itself.
+            std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        }
+        for name in bins {
+            let relative = format!("src/bin/{name}.rs");
+            std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+            std::fs::write(dir.join(&relative), "fn main() {}\n").unwrap();
+            manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = \"{relative}\"\n");
+        }
+        for name in examples {
+            let relative = format!("examples/{name}.rs");
+            std::fs::create_dir_all(dir.join("examples")).unwrap();
+            std::fs::write(dir.join(&relative), "fn main() {}\n").unwrap();
+            manifest += &format!("\n[[example]]\nname = \"{name}\"\npath = \"{relative}\"\n");
+        }
+        manifest += bundle;
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    /// Reads the settings of the package in `dir`, as `cargo bundle` would
+    /// with `--format deb` plus `args`.
+    fn settings_in(dir: &Path, args: &[&str]) -> crate::Result<Settings> {
+        let mut cli_args = vec!["cargo-bundle", "--format", "deb"];
+        cli_args.extend_from_slice(args);
+        let cli = crate::Cli::try_parse_from(&cli_args)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        Settings::new(dir.to_path_buf(), &cli)
+    }
+
+    /// A throwaway package with `bins`/`examples` targets and the given
+    /// bundle table, plus the settings read from it.
+    fn bundled(
+        bins: &[&str],
+        examples: &[&str],
+        bundle: &str,
+        args: &[&str],
+    ) -> crate::Result<(tempfile::TempDir, Settings)> {
+        let dir = tempfile::tempdir()?;
+        write_package(dir.path(), bins, examples, bundle);
+        let settings = settings_in(dir.path(), args)?;
+        Ok((dir, settings))
+    }
+
+    /// A `[package.metadata.bundle]` table with the required identifier.
+    fn bundle_table(tables: &str) -> String {
+        format!("\n[package.metadata.bundle]\nidentifier = \"com.example.peer\"\n{tables}")
+    }
+
+    /// The full chain of an error, including its contexts.
+    fn chain(error: &anyhow::Error) -> String {
+        format!("{error:#}")
+    }
 
     #[test]
     fn parse_cargo_toml() {
@@ -1900,6 +2121,355 @@ mod tests {
         );
     }
 
+    /// Every executable is a peer that defaults to a non-GUI application,
+    /// including the first one in the manifest.
+    #[test]
+    fn every_executable_defaults_to_non_gui() {
+        let (_dir, settings) = bundled(
+            &["peer-one", "peer-two", "peer-three"],
+            &[],
+            &bundle_table(
+                "[package.metadata.bundle.executables.peer-one]\n\
+                 [package.metadata.bundle.executables.peer-two]\n\
+                 [package.metadata.bundle.executables.peer-three]\n",
+            ),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            settings.executable_names(),
+            ["peer-one", "peer-three", "peer-two"],
+            "executables are stored in deterministic target-name order"
+        );
+        for executable in settings.executables() {
+            assert!(
+                !executable.is_gui(),
+                "{} must default to gui = false",
+                executable.name()
+            );
+            assert!(!executable.desktop_shortcut());
+        }
+        assert!(settings.gui_executables().is_empty());
+    }
+
+    /// Neither the order the manifest declares the executable tables in nor
+    /// the order the CLI flags name the targets changes selection, GUI
+    /// status or metadata.
+    #[test]
+    fn declaration_and_cli_order_do_not_change_the_selection() {
+        let forward = bundled(
+            &["peer-one", "peer-two", "peer-three"],
+            &[],
+            &bundle_table(
+                "[package.metadata.bundle.executables.peer-one]\ngui = true\n\
+                 [package.metadata.bundle.executables.peer-two]\n\
+                 [package.metadata.bundle.executables.peer-three]\n",
+            ),
+            &[],
+        )
+        .unwrap()
+        .1;
+        let reversed = bundled(
+            &["peer-three", "peer-two", "peer-one"],
+            &[],
+            &bundle_table(
+                "[package.metadata.bundle.executables.peer-three]\n\
+                 [package.metadata.bundle.executables.peer-two]\n\
+                 [package.metadata.bundle.executables.peer-one]\ngui = true\n",
+            ),
+            &[],
+        )
+        .unwrap()
+        .1;
+
+        assert_eq!(forward.executable_names(), reversed.executable_names());
+        for (left, right) in forward.executables().iter().zip(reversed.executables()) {
+            assert_eq!(left.name(), right.name());
+            assert_eq!(left.is_gui(), right.is_gui());
+            assert_eq!(left.display_name(), right.display_name());
+        }
+        assert_eq!(forward.gui_executables().len(), 1);
+        assert_eq!(forward.gui_executables()[0].name(), "peer-one");
+
+        // Repeating a `--bin` value or reordering the flags changes nothing.
+        let bundle = bundle_table(
+            "[package.metadata.bundle.executables.peer-one]\ngui = true\n\
+             [package.metadata.bundle.executables.peer-two]\n",
+        );
+        let first = bundled(
+            &["peer-one", "peer-two"],
+            &[],
+            &bundle,
+            &[
+                "--bin", "peer-two", "--bin", "peer-one", "--bin", "peer-two",
+            ],
+        )
+        .unwrap()
+        .1;
+        let second = bundled(
+            &["peer-one", "peer-two"],
+            &[],
+            &bundle,
+            &["--bin", "peer-one", "--bin", "peer-two"],
+        )
+        .unwrap()
+        .1;
+        assert_eq!(first.executable_names(), ["peer-one", "peer-two"]);
+        assert_eq!(first.executable_names(), second.executable_names());
+        assert_eq!(first.gui_executables().len(), 1);
+        assert_eq!(
+            first.gui_executables().len(),
+            second.gui_executables().len()
+        );
+    }
+
+    /// An empty executable table ships that binary with defaults.
+    #[test]
+    fn an_empty_executable_table_ships_a_non_gui_binary() {
+        let (_dir, settings) = bundled(
+            &["acme-cli"],
+            &[],
+            &bundle_table("[package.metadata.bundle.executables.acme-cli]\n"),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(settings.executable_names(), ["acme-cli"]);
+        assert!(!settings.executables()[0].is_gui());
+        assert!(settings.executables()[0].display_name().is_none());
+    }
+
+    /// A package with exactly one binary selects it implicitly; a package
+    /// with several binaries and no executable tables must say so.
+    #[test]
+    fn implicit_selection_needs_a_sole_binary() {
+        let (_dir, settings) = bundled(
+            &[],
+            &[],
+            "\n[package.metadata.bundle]\nidentifier = \"com.example.solo\"\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(settings.executable_names(), ["peer"]);
+        assert!(!settings.executables()[0].is_gui());
+
+        let error = bundled(
+            &["one", "two"],
+            &[],
+            "\n[package.metadata.bundle]\nidentifier = \"com.example.multi\"\n",
+            &[],
+        )
+        .unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("executables"), "{message}");
+        assert!(message.contains("one, two"), "{message}");
+    }
+
+    /// The clean-sheet schema rejects every key of the old primary-
+    /// executable model, and rejects bundle-wide keys inside an executable
+    /// table.
+    #[test]
+    fn old_manifest_keys_are_rejected() {
+        let cases = [
+            ("main = \"app\"", "main"),
+            ("bins = [\"app\"]", "bins"),
+            ("[bin.app]\ngui = true", "bin"),
+            ("[example.demo]", "example"),
+            ("gui = true", "gui"),
+            ("desktop_shortcut = true", "desktop_shortcut"),
+            ("[osx]\nframeworks = []", "osx"),
+            ("deb_depends = [\"libssl3\"]", "deb_depends"),
+            (
+                "appimage_metainfo_path = \"a.xml\"",
+                "appimage_metainfo_path",
+            ),
+            ("appimage_compression = \"lz4\"", "appimage_compression"),
+            ("apple_signing_p12 = \"a.p12\"", "apple_signing_p12"),
+            (
+                "apple_provisioning_profile = \"a.profile\"",
+                "apple_provisioning_profile",
+            ),
+            ("[linux]\nmime_types = []", "linux"),
+            // Bundle-wide keys inside a per-executable launcher table.
+            ("[executables.app]\nresources = [\"x\"]", "resources"),
+            ("[executables.app]\nservices.x.binary = \"app\"", "services"),
+            ("[executables.app.executables.other]", "executables"),
+            ("[executables.app.msi]\nelevate = false", "msi"),
+        ];
+        for (manifest, expected) in cases {
+            let error = toml::from_str::<BundleSettings>(manifest).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(expected), "{manifest}: {message}");
+        }
+
+        // The new tables parse.
+        let bundle: BundleSettings = toml::from_str(
+            "[macos]\nframeworks = [\"WebKit.framework\"]\n\
+             [deb]\ndepends = [\"libssl3\"]\n\
+             [appimage]\nmetainfo_path = \"a.xml\"\n\
+             [apple_signing]\np12 = \"a.p12\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            bundle.macos.unwrap().frameworks,
+            Some(vec!["WebKit.framework".into()])
+        );
+        assert_eq!(bundle.deb.unwrap().depends, Some(vec!["libssl3".into()]));
+    }
+
+    /// `kind = "example"` selects a Cargo example target and resolves its
+    /// output into the examples directory.
+    #[test]
+    fn example_targets_use_the_examples_output_directory() {
+        let (_dir, settings) = bundled(
+            &["peer"],
+            &["demo"],
+            &bundle_table(
+                "[package.metadata.bundle.executables.peer]\n\
+                 [package.metadata.bundle.executables.demo]\nkind = \"example\"\n",
+            ),
+            &[],
+        )
+        .unwrap();
+
+        let by_name = |name: &str| {
+            settings
+                .executables()
+                .iter()
+                .find(|executable| executable.name() == name)
+                .unwrap()
+        };
+        let demo = by_name("demo");
+        assert_eq!(demo.kind(), ExecutableKind::Example);
+        assert!(demo.path().ends_with("examples/demo"), "{:?}", demo.path());
+        let peer = by_name("peer");
+        assert_eq!(peer.kind(), ExecutableKind::Bin);
+        assert!(
+            !peer.path().to_string_lossy().contains("examples"),
+            "{:?}",
+            peer.path()
+        );
+
+        // A `kind` that matches no target fails while settings are read.
+        let error = bundled(
+            &["peer"],
+            &[],
+            &bundle_table("[package.metadata.bundle.executables.peer]\nkind = \"example\"\n"),
+            &[],
+        )
+        .unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("`example` target"), "{message}");
+    }
+
+    /// A bundle identifier is required and is never derived from an
+    /// executable.
+    #[test]
+    fn a_bundle_identifier_is_required() {
+        let error = bundled(
+            &[],
+            &[],
+            "\n[package.metadata.bundle]\nname = \"Anonymous\"\n",
+            &[],
+        )
+        .unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("identifier"), "{message}");
+    }
+
+    /// Services always name an explicit host executable from the selection.
+    #[test]
+    fn services_name_a_selected_host_executable() {
+        // `binary` is required.
+        let error = toml::from_str::<BundleSettings>("[services.acmed]").unwrap_err();
+        assert!(error.to_string().contains("binary"), "{error}");
+
+        // An unknown host fails while the settings are read.
+        let error = bundled(
+            &["host"],
+            &[],
+            &bundle_table(
+                "[package.metadata.bundle.executables.host]\n\
+                 [package.metadata.bundle.services.acmed]\nbinary = \"ghost\"\n",
+            ),
+            &[],
+        )
+        .unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("services.acmed"), "{message}");
+        assert!(message.contains("ghost"), "{message}");
+
+        // A host that is not part of the selection fails as well.
+        let error = bundled(
+            &["host", "daemon"],
+            &[],
+            &bundle_table(
+                "[package.metadata.bundle.executables.host]\n\
+                 [package.metadata.bundle.executables.daemon]\n\
+                 [package.metadata.bundle.services.acmed]\nbinary = \"daemon\"\n",
+            ),
+            &["--bin", "host"],
+        )
+        .unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("services.acmed"), "{message}");
+        assert!(message.contains("daemon"), "{message}");
+    }
+
+    /// `desktop_shortcut` is opt-in per GUI executable and rejected on a
+    /// non-GUI one.
+    #[test]
+    fn desktop_shortcut_requires_gui() {
+        let bundle: BundleSettings =
+            toml::from_str("[executables.cli]\ndesktop_shortcut = true").unwrap();
+        let error = bundle.validate().unwrap_err();
+        assert!(error.to_string().contains("desktop_shortcut"), "{error}");
+
+        let bundle: BundleSettings =
+            toml::from_str("[executables.tool]\ngui = true\ndesktop_shortcut = true").unwrap();
+        assert!(bundle.validate().is_ok());
+
+        let error = bundled(
+            &["cli"],
+            &[],
+            &bundle_table("[package.metadata.bundle.executables.cli]\ndesktop_shortcut = true\n"),
+            &[],
+        )
+        .unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("desktop_shortcut"), "{message}");
+        assert!(message.contains("gui = true"), "{message}");
+    }
+
+    /// A prebuilt path stands in for exactly one executable.
+    #[test]
+    fn binary_path_needs_a_single_selected_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_package(
+            dir.path(),
+            &["one", "two"],
+            &[],
+            &bundle_table(
+                "[package.metadata.bundle.executables.one]\n\
+                 [package.metadata.bundle.executables.two]\n",
+            ),
+        );
+        let cli = crate::Cli::try_parse_from([
+            "cargo-bundle",
+            "--format",
+            "deb",
+            "--binary-path",
+            "prebuilt",
+        ])
+        .unwrap();
+        let error = Settings::new(dir.path().to_path_buf(), &cli).unwrap_err();
+        let message = chain(&error);
+        assert!(message.contains("--binary-path"), "{message}");
+        assert!(message.contains("one"), "{message}");
+        assert!(message.contains("two"), "{message}");
+    }
+
     #[test]
     fn platform_tables_are_typed() {
         let bundle: BundleSettings = toml::from_str(
@@ -1908,7 +2478,7 @@ mod tests {
                 identifier = "com.example.shared"
                 resources = ["shared"]
 
-                [osx]
+                [macos]
                 frameworks = ["WebKit.framework"]
             "#,
         )
@@ -1916,10 +2486,13 @@ mod tests {
 
         assert_eq!(bundle.name.as_deref(), Some("Cross-platform name"));
         assert_eq!(
-            bundle.osx.unwrap().frameworks,
+            bundle.macos.unwrap().frameworks,
             Some(vec!["WebKit.framework".into()])
         );
         assert!(toml::from_str::<BundleSettings>("frameworks = [\"WebKit.framework\"]").is_err());
+        assert!(
+            toml::from_str::<BundleSettings>("macos_frameworks = [\"WebKit.framework\"]").is_err()
+        );
         assert!(
             toml::from_str::<BundleSettings>("osx_frameworks = [\"WebKit.framework\"]").is_err()
         );
@@ -1929,9 +2502,10 @@ mod tests {
     fn parses_signing_configuration() {
         let bundle: BundleSettings = toml::from_str(
             r#"
-                apple_signing_p12 = "certs/apple.p12"
-                apple_signing_password_env = "APPLE_SIGNING_PASSWORD"
-                apple_provisioning_profile = "profiles/app.profile"
+                [apple_signing]
+                p12 = "certs/apple.p12"
+                password_env = "APPLE_SIGNING_PASSWORD"
+                provisioning_profile = "profiles/app.profile"
 
                 [windows_signing]
                 certificate_path = "certs/windows.p12"
@@ -1943,12 +2517,14 @@ mod tests {
         )
         .unwrap();
 
+        let apple = bundle.apple_signing.unwrap();
+        assert_eq!(apple.p12, Some(PathBuf::from("certs/apple.p12")));
         assert_eq!(
-            bundle.apple_signing_p12,
-            Some(PathBuf::from("certs/apple.p12"))
+            apple.password_env.as_deref(),
+            Some("APPLE_SIGNING_PASSWORD")
         );
         assert_eq!(
-            bundle.apple_provisioning_profile,
+            apple.provisioning_profile,
             Some(PathBuf::from("profiles/app.profile"))
         );
         assert_eq!(
@@ -1964,34 +2540,6 @@ mod tests {
             bundle.linux_signing.as_ref().unwrap().identity_token_env,
             "SIGSTORE_ID_TOKEN"
         );
-    }
-
-    #[test]
-    fn parse_bin_and_example_bundles() {
-        let toml_str = "\
-            [bin.foo]\n\
-            name = \"Foo App\"\n\
-            \n\
-            [bin.bar]\n\
-            name = \"Bar App\"\n\
-            \n\
-            [example.baz]\n\
-            name = \"Baz Example\"\n";
-        let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
-        assert!(bundle.example.is_some());
-
-        let bins = bundle.bin.as_ref().unwrap();
-        assert!(bins.contains_key("foo"));
-        let foo: &BundleSettings = bins.get("foo").unwrap();
-        assert_eq!(foo.name, Some("Foo App".to_string()));
-        assert!(bins.contains_key("bar"));
-        let bar: &BundleSettings = bins.get("bar").unwrap();
-        assert_eq!(bar.name, Some("Bar App".to_string()));
-
-        let examples = bundle.example.as_ref().unwrap();
-        assert!(examples.contains_key("baz"));
-        let baz: &BundleSettings = examples.get("baz").unwrap();
-        assert_eq!(baz.name, Some("Baz Example".to_string()));
     }
 
     #[test]
@@ -2062,40 +2610,47 @@ mod tests {
     }
 
     #[test]
-    fn osx_localizations_parses_from_toml() {
+    fn macos_localizations_parses_from_toml() {
         let toml_str = r#"
-            [osx.localizations.fr]
+            [macos.localizations.fr]
             CFBundleDisplayName = "Mon Application"
 
-            [osx.localizations.de]
+            [macos.localizations.de]
             CFBundleDisplayName = "Meine Anwendung"
         "#;
         let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
-        let locs = bundle.osx.unwrap().localizations.unwrap();
+        let locs = bundle.macos.unwrap().localizations.unwrap();
         assert_eq!(locs["fr"]["CFBundleDisplayName"], "Mon Application");
         assert_eq!(locs["de"]["CFBundleDisplayName"], "Meine Anwendung");
     }
 
     #[test]
-    fn linux_localizations_parses_from_toml() {
+    fn linux_localizations_parses_per_executable() {
         let toml_str = r#"
-            [linux.localizations.fr]
+            [executables.app.linux.localizations.fr]
             Name = "Mon App"
             Comment = "Une description"
             GenericName = "Utilitaire"
             Keywords = ["outil", "utilitaire"]
 
-            [linux.localizations.de]
+            [executables.app.linux.localizations.de]
             Name = "Meine App"
             Comment = "Eine Beschreibung"
             Keywords = "werkzeug;dienstprogramm"
 
-            [linux.localizations.pt_BR]
+            [executables.app.linux.localizations.pt_BR]
             Name = "Meu App"
             Comment = "Uma descrição"
         "#;
         let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
-        let locs = bundle.linux.unwrap().localizations.unwrap();
+        let executables = bundle.executables.unwrap();
+        let locs = executables["app"]
+            .linux
+            .as_ref()
+            .unwrap()
+            .localizations
+            .as_ref()
+            .unwrap();
 
         assert_eq!(locs["fr"].name.as_deref(), Some("Mon App"));
         assert_eq!(locs["fr"].comment.as_deref(), Some("Une description"));
@@ -2123,31 +2678,40 @@ mod tests {
         let toml_str = r#"
             name = "AppImage App"
             identifier = "com.example.appimage"
-            appimage_metainfo_path = "assets/metainfo.xml"
-            appimage_compression = "lz4"
 
-            [linux]
+            [appimage]
+            metainfo_path = "assets/metainfo.xml"
+            compression = "lz4"
+
+            [executables.myapp]
+            gui = true
+
+            [executables.myapp.linux]
             startup_wm_class = "myapp"
 
-            [linux.desktop_actions.new-window]
+            [executables.myapp.linux.desktop_actions.new-window]
             Name = "New Window"
             Exec = "myapp --new-window"
 
-            [linux.desktop_actions.new-window.NameLocalized]
+            [executables.myapp.linux.desktop_actions.new-window.NameLocalized]
             fr = "Nouvelle fenetre"
         "#;
         let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(
-            bundle.appimage_metainfo_path.as_deref(),
+            bundle.appimage.as_ref().unwrap().metainfo_path.as_deref(),
             Some("assets/metainfo.xml")
         );
-        assert_eq!(bundle.appimage_compression.as_deref(), Some("lz4"));
         assert_eq!(
-            bundle.linux.as_ref().unwrap().startup_wm_class.as_deref(),
-            Some("myapp")
+            bundle.appimage.as_ref().unwrap().compression.as_deref(),
+            Some("lz4")
         );
 
-        let actions = bundle.linux.unwrap().desktop_actions.unwrap();
+        let executable = &bundle.executables.unwrap()["myapp"];
+        assert_eq!(executable.gui, Some(true));
+        let linux = executable.linux.as_ref().unwrap();
+        assert_eq!(linux.startup_wm_class.as_deref(), Some("myapp"));
+
+        let actions = linux.desktop_actions.as_ref().unwrap();
         let action = &actions["new-window"];
         assert_eq!(action.name, "New Window");
         assert_eq!(action.exec.as_deref(), Some("myapp --new-window"));
@@ -2159,46 +2723,53 @@ mod tests {
     }
 
     #[test]
-    fn parse_bins_and_gui_flags() {
+    fn parse_executable_tables() {
         let toml_str = r#"
             identifier = "com.example.multibin"
-            bins = ["multibin", "multibin-tool", "multibin-helper"]
 
-            [bin.multibin-tool]
+            [executables.multibin]
+            gui = true
+            name = "MultiBin"
+
+            [executables.multibin-tool]
             gui = true
             desktop_shortcut = true
             name = "MultiBin Tool"
             short_description = "The MultiBin tool"
+
+            [executables.multibin-helper]
+
+            [executables.demo]
+            kind = "example"
         "#;
         let bundle: BundleSettings = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            bundle.bins,
-            Some(vec![
-                "multibin".to_string(),
-                "multibin-tool".to_string(),
-                "multibin-helper".to_string(),
-            ])
-        );
-        // The main executable is a GUI application unless it says otherwise.
-        assert_eq!(bundle.gui, None);
-        // Desktop shortcuts are opt-in per executable, off by default.
-        assert_eq!(bundle.desktop_shortcut, None);
+        let executables = bundle.executables.unwrap();
 
-        let bins = bundle.bin.as_ref().unwrap();
-        let tool = bins.get("multibin-tool").unwrap();
+        let tool = &executables["multibin-tool"];
+        assert_eq!(tool.kind, ExecutableKind::Bin);
         assert_eq!(tool.gui, Some(true));
         assert_eq!(tool.desktop_shortcut, Some(true));
         assert_eq!(tool.name.as_deref(), Some("MultiBin Tool"));
         assert_eq!(tool.short_description.as_deref(), Some("The MultiBin tool"));
-        // Binaries without their own table are shipped without an entry point.
-        assert!(!bins.contains_key("multibin-helper"));
+
+        // An empty table ships the binary without a launcher.
+        assert!(executables.contains_key("multibin-helper"));
+        assert_eq!(executables["multibin-helper"].gui, None);
+
+        assert_eq!(executables["demo"].kind, ExecutableKind::Example);
+
+        // `gui` and `desktop_shortcut` are not bundle-wide settings.
+        assert!(toml::from_str::<BundleSettings>("gui = true").is_err());
     }
 
     #[test]
     fn parse_services() {
         let toml_str = r#"
             identifier = "com.example.acme"
-            bins = ["acme", "acmed"]
+
+            [executables.acme]
+
+            [executables.acmed]
 
             [services.acme_worker]
             display_name = "Acme Worker"
@@ -2228,7 +2799,7 @@ mod tests {
         // The table key doubles as the service name.
         assert_eq!(service.service_name("acme_worker"), "acme_worker");
         assert_eq!(service.service_display_name("acme_worker"), "Acme Worker");
-        assert_eq!(service.binary.as_deref(), Some("acmed"));
+        assert_eq!(service.binary, "acmed");
         assert_eq!(service.start_type(), ServiceStartType::Demand);
         assert_eq!(service.kind(), ServiceKind::ShareProcess);
         assert_eq!(service.error_control(), ServiceErrorControl::Critical);

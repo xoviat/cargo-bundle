@@ -11,6 +11,7 @@
 use super::common;
 use super::signing;
 use crate::Settings;
+use crate::bundle::settings::Executable;
 use anyhow::Context;
 use image::{self, GenericImageView};
 use std::collections::BTreeSet;
@@ -47,11 +48,15 @@ pub fn bundle_project_at(settings: &Settings, output_dir: &Path) -> crate::Resul
 
     let icon_filenames =
         generate_icon_files(&bundle_dir, settings).with_context(|| "Failed to create app icons")?;
-    generate_info_plist(&bundle_dir, settings, &icon_filenames)
+    // An iOS application ships exactly one executable and it must be the
+    // GUI application; `Settings::single_executable` refuses any other
+    // selection rather than picking one.
+    let executable = settings.single_executable()?;
+    generate_info_plist(&bundle_dir, settings, executable, &icon_filenames)
         .with_context(|| "Failed to create Info.plist")?;
-    let bin_path = bundle_dir.join(settings.binary_name());
-    common::copy_file(settings.binary_path(), &bin_path)
-        .with_context(|| format!("Failed to copy binary from {:?}", settings.binary_path()))?;
+    let bin_path = bundle_dir.join(executable.file_name());
+    common::copy_file(executable.path(), &bin_path)
+        .with_context(|| format!("Failed to copy binary from {:?}", executable.path()))?;
     signing::embed_apple_provisioning_profile(
         settings,
         &bundle_dir.join("embedded.mobileprovision"),
@@ -132,6 +137,7 @@ fn generate_icon_files(bundle_dir: &Path, settings: &Settings) -> crate::Result<
 fn generate_info_plist(
     bundle_dir: &Path,
     settings: &Settings,
+    executable: &Executable,
     icon_filenames: &Vec<String>,
 ) -> crate::Result<()> {
     let file = &mut common::create_file(&bundle_dir.join("Info.plist"))?;
@@ -162,7 +168,7 @@ fn generate_info_plist(
     write!(
         file,
         "  <key>CFBundleExecutable</key>\n  <string>{}</string>\n",
-        settings.binary_name()
+        executable.file_name()
     )?;
     write!(
         file,

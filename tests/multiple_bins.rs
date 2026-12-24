@@ -1,5 +1,6 @@
 //! Bundling a package that ships several executables, only some of which are
-//! GUI applications.
+//! GUI applications: every GUI executable gets its own launcher, and no
+//! executable has any special status.
 
 mod common;
 
@@ -18,6 +19,8 @@ fn setup_fixture_binaries() {
     fs::create_dir_all(&bin_dir).unwrap();
     for name in ["multibin", "multibin-tool", "multibin-helper"] {
         fs::write(bin_dir.join(name), b"dummy binary content").unwrap();
+        // The Windows package types look for the `.exe`-suffixed name.
+        fs::write(bin_dir.join(format!("{name}.exe")), b"dummy binary content").unwrap();
     }
 }
 
@@ -31,8 +34,12 @@ fn run_bundle(args: &[&str]) -> std::process::Output {
         .expect("Failed to execute cargo-bundle")
 }
 
-#[test]
-fn deb_ships_every_executable_and_only_gui_entry_points() {
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Builds the `deb` package and returns the directory it was staged in.
+fn build_deb() -> PathBuf {
     let output = run_bundle(&["bundle", "--format", "deb"]);
     assert!(
         output.status.success(),
@@ -50,19 +57,23 @@ fn deb_ships_every_executable_and_only_gui_entry_points() {
         "Debian package not found at {deb_path:?}"
     );
 
-    let package_dir = deb_path
+    deb_path
         .parent()
         .unwrap()
-        .join(deb_path.file_stem().unwrap());
+        .join(deb_path.file_stem().unwrap())
+}
 
-    // Every entry of `bins` is shipped next to the others.
+#[test]
+fn deb_ships_every_executable_and_one_launcher_per_gui_executable() {
+    let package_dir = build_deb();
+
+    // Every declared executable is shipped next to the others.
     for name in ["multibin", "multibin-tool", "multibin-helper"] {
         let executable = package_dir.join(format!("data/usr/bin/{name}"));
         assert!(executable.exists(), "{executable:?} was not bundled");
     }
 
-    // The main executable and `multibin-tool` are GUI applications;
-    // `multibin-helper` is not, so it gets no launcher entry.
+    // Each GUI executable gets its own launcher; the non-GUI one gets none.
     for name in ["multibin", "multibin-tool"] {
         let desktop_entry = package_dir.join(format!("data/usr/share/applications/{name}.desktop"));
         assert!(
@@ -75,6 +86,65 @@ fn deb_ships_every_executable_and_only_gui_entry_points() {
         !helper_entry.exists(),
         "non-GUI executable multibin-helper must not get a .desktop file"
     );
+
+    // Launcher icons are installed under the launcher names, one set per
+    // GUI executable; the bundle-wide `icon` default is not the only source.
+    for name in ["multibin", "multibin-tool"] {
+        let icon = package_dir.join(format!(
+            "data/usr/share/icons/hicolor/scalable/apps/{name}.svg"
+        ));
+        assert!(icon.exists(), "no launcher icon for {name}: {icon:?}");
+    }
+
+    // Every launcher carries its own arguments, MIME types, WM class,
+    // actions and localizations - the settings of another executable never
+    // leak into it.
+    let main_entry =
+        fs::read_to_string(package_dir.join("data/usr/share/applications/multibin.desktop"))
+            .unwrap();
+    assert!(main_entry.contains("Exec=multibin %F\n"), "{main_entry}");
+    assert!(
+        main_entry.contains("MimeType=application/x-multibin;\n"),
+        "{main_entry}"
+    );
+    assert!(
+        main_entry.contains("StartupWMClass=multibin\n"),
+        "{main_entry}"
+    );
+    assert!(main_entry.contains("Name=MultiBin\n"), "{main_entry}");
+    assert!(main_entry.contains("Icon=multibin\n"), "{main_entry}");
+    assert!(main_entry.contains("Actions=open;\n"), "{main_entry}");
+    assert!(
+        main_entry.contains("[Desktop Action open]\n"),
+        "{main_entry}"
+    );
+    assert!(
+        main_entry.contains("Exec=multibin --open\n"),
+        "{main_entry}"
+    );
+    assert!(
+        main_entry.contains("Name[fr]=MultiBin français\n"),
+        "{main_entry}"
+    );
+
+    let tool_entry =
+        fs::read_to_string(package_dir.join("data/usr/share/applications/multibin-tool.desktop"))
+            .unwrap();
+    assert!(tool_entry.contains("Exec=multibin-tool\n"), "{tool_entry}");
+    assert!(!tool_entry.contains("%F"), "{tool_entry}");
+    assert!(
+        tool_entry.contains("MimeType=application/x-multibin-tool;\n"),
+        "{tool_entry}"
+    );
+    assert!(tool_entry.contains("Terminal=true\n"), "{tool_entry}");
+    assert!(tool_entry.contains("Name=MultiBin Tool\n"), "{tool_entry}");
+    assert!(
+        tool_entry.contains("Comment=The MultiBin tool\n"),
+        "{tool_entry}"
+    );
+    assert!(tool_entry.contains("Icon=multibin-tool\n"), "{tool_entry}");
+    assert!(!tool_entry.contains("Actions="), "{tool_entry}");
+    assert!(!tool_entry.contains("StartupWMClass="), "{tool_entry}");
 
     // The same service definition that the Windows formats turn into
     // `ServiceInstall` rows becomes a systemd unit here.
@@ -112,35 +182,47 @@ fn deb_ships_every_executable_and_only_gui_entry_points() {
         postrm.contains("systemctl disable multibin-worker.service"),
         "{postrm}"
     );
-
-    // Each entry points at its own executable and name.
-    let tool_entry =
-        fs::read_to_string(package_dir.join("data/usr/share/applications/multibin-tool.desktop"))
-            .unwrap();
-    assert!(tool_entry.contains("Exec=multibin-tool\n"), "{tool_entry}");
-    assert!(tool_entry.contains("Name=MultiBin Tool\n"), "{tool_entry}");
-    assert!(
-        tool_entry.contains("Comment=The MultiBin tool\n"),
-        "{tool_entry}"
-    );
 }
 
+/// Single-application containers and the bare executable cannot represent
+/// several GUI applications, while `msi`/`wxsmsi`/`deb` can.
 #[test]
-fn single_entry_point_format_fails_for_multiple_gui_applications() {
-    let output = run_bundle(&["bundle", "--format", "exe"]);
-    assert!(
-        !output.status.success(),
-        "expected cargo-bundle to reject several GUI applications for `exe`"
-    );
+fn formats_that_cannot_carry_every_launcher_fail_with_a_fix() {
+    for (format, expected) in [
+        ("exe", "exactly one executable"),
+        ("osx", "single application container"),
+        ("dmg", "single application container"),
+        ("appimage", "single application container"),
+        ("ios", "exactly one executable"),
+        ("ipa", "exactly one executable"),
+    ] {
+        let output = run_bundle(&["bundle", "--format", format]);
+        assert!(
+            !output.status.success(),
+            "expected cargo-bundle to reject several GUI applications for `{format}`"
+        );
+        let stderr = stderr(&output);
+        assert!(
+            stderr.contains(expected),
+            "`{format}`: unexpected error:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("multibin-tool"),
+            "`{format}`: the GUI executables must be named:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("Fix this"),
+            "`{format}`: the error must say how to fix it:\n{stderr}"
+        );
+    }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The formats that carry one entry point per GUI application accept the
+    // same selection (they are only checked here; building them is covered
+    // by the `msi` unit tests).
+    let output = run_bundle(&["bundle", "--format", "msi"]);
     assert!(
-        stderr.contains("cannot package multiple GUI applications"),
-        "unexpected error:\n{stderr}"
+        output.status.success(),
+        "msi must accept several GUI executables:\n{}",
+        stderr(&output)
     );
-    assert!(
-        stderr.contains("multibin-tool"),
-        "unexpected error:\n{stderr}"
-    );
-    assert!(stderr.contains("`deb`"), "unexpected error:\n{stderr}");
 }

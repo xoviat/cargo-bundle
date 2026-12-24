@@ -4,6 +4,7 @@ mod common;
 mod dmg_bundle;
 #[cfg(unix)]
 mod dmg_finder;
+mod entry_point;
 mod ios_bundle;
 mod ipa_bundle;
 mod license_rtf;
@@ -20,12 +21,14 @@ mod windows;
 mod wxsmsi_bundle;
 
 pub use self::common::{print_error, print_finished};
-pub use self::settings::{BuildArtifact, PackageType, Settings};
+pub use self::settings::{ExecutableKind, PackageType, Settings};
 use crate::bundle::linux::{appimage, deb_bundle, rpm_bundle};
+use anyhow::Context;
 use std::path::PathBuf;
 
 pub fn bundle_project(settings: Settings) -> crate::Result<Vec<PathBuf>> {
     let package_types = settings.package_types()?;
+    validate_format_selection(&settings, &package_types)?;
     validate_bundle_inputs(&settings, &package_types)?;
     let mut paths = Vec::new();
     for package_type in package_types {
@@ -53,13 +56,36 @@ pub fn bundle_project(settings: Settings) -> crate::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Fails, before anything is built or copied, when the selected executables
+/// cannot be represented by one of the requested formats or when a service
+/// does not name a selected host executable.
+///
+/// This runs both while the settings are read (so a doomed bundle never
+/// reaches a compiler) and again before packaging.
+pub fn validate_format_selection(
+    settings: &Settings,
+    package_types: &[PackageType],
+) -> crate::Result<()> {
+    for package_type in package_types {
+        entry_point::resolve(settings, *package_type)?;
+    }
+    for (key, service) in settings.services().into_iter().flatten() {
+        settings.service_executable(service).with_context(|| {
+            format!(
+                "The service `[package.metadata.bundle.services.{key}]` does not name a \
+                     host executable selected for this bundle"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Fails early, with an actionable message, when a requested input file is
 /// missing, and warns when a configured section cannot be honoured by the
 /// formats that are about to be produced.
 fn validate_bundle_inputs(settings: &Settings, package_types: &[PackageType]) -> crate::Result<()> {
     // Configuration errors are reported before missing-file errors, so that
     // an impossible request is never masked by a build problem.
-    validate_gui_support(settings, package_types)?;
     for executable in settings.executables() {
         if !executable.path().is_file() {
             let build_command = if executable.is_go_target() {
@@ -102,46 +128,4 @@ fn validate_bundle_inputs(settings: &Settings, package_types: &[PackageType]) ->
         )?;
     }
     Ok(())
-}
-
-/// Fails, with an explanation, when a requested format cannot carry an entry
-/// point for every GUI application in the bundle.
-fn validate_gui_support(settings: &Settings, package_types: &[PackageType]) -> crate::Result<()> {
-    let gui_executables = settings.gui_executables();
-    if gui_executables.len() < 2 {
-        return Ok(());
-    }
-    let unsupported = package_types
-        .iter()
-        .filter(|package_type| !package_type.supports_multiple_gui_apps())
-        .map(|package_type| package_type.short_name())
-        .collect::<Vec<_>>();
-    if unsupported.is_empty() {
-        return Ok(());
-    }
-    let supported = PackageType::all()
-        .iter()
-        .filter_map(|name| PackageType::from_short_name(name))
-        .filter(|package_type| package_type.supports_multiple_gui_apps())
-        .map(|package_type| format!("`{}`", package_type.short_name()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let gui_names = gui_executables
-        .iter()
-        .map(|executable| executable.name())
-        .collect::<Vec<_>>()
-        .join(", ");
-    anyhow::bail!(
-        "`{}` format{} cannot package multiple GUI applications.\n\
-         \x20   GUI executables: {gui_names}\n\
-         \x20   Each of these formats has exactly one entry point: a macOS `.app`, an\n\
-         \x20   AppImage and the iOS/Android bundles are single-application containers,\n\
-         \x20   and the `exe` format produces a bare executable without shortcuts.\n\
-         \x20   Formats that can carry an entry point for every GUI application: {supported}.\n\
-         \x20   Fix this by removing `gui = true` from the extra binaries in\n\
-         \x20   `[package.metadata.bundle.bin.<name>]`, or by building one bundle per\n\
-         \x20   GUI application with `cargo bundle --bin <name>`.",
-        unsupported.join("`, `"),
-        if unsupported.len() > 1 { "s" } else { "" },
-    );
 }

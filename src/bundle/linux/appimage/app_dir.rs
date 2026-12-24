@@ -2,10 +2,11 @@
 
 use super::context::AppImageContext;
 use super::set_executable_permissions;
-use crate::bundle::linux::desktop::{DesktopFileOptions, generate_desktop_file};
-use crate::bundle::linux::icons::generate_icon_files;
+use crate::bundle::linux::desktop::{DesktopFileOptions, generate_desktop_files};
+use crate::bundle::linux::icons::install_icon_files;
 use crate::bundle::localization::LinuxDesktopLocalizations;
-use crate::bundle::{Settings, common};
+use crate::bundle::settings::{Executable, PackageType};
+use crate::bundle::{Settings, common, entry_point};
 use anyhow::Context;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
@@ -20,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct AppDirectory<'a> {
     settings: &'a Settings,
+    /// The executable `AppRun` points at; the format's resolved entry point.
+    launch: &'a Executable,
     pub(super) path: PathBuf,
 }
 
@@ -28,8 +31,11 @@ impl<'a> AppDirectory<'a> {
         settings: &'a Settings,
         context: &'a AppImageContext,
     ) -> crate::Result<Self> {
+        let entry_point = entry_point::resolve(settings, PackageType::AppImage)?
+            .expect("the AppImage format always needs an entry point");
         let directory = Self {
             settings,
+            launch: entry_point.executable(),
             path: context.app_directory_path.clone(),
         };
 
@@ -42,9 +48,6 @@ impl<'a> AppDirectory<'a> {
     }
 
     fn stage_executable(&self) -> crate::Result<()> {
-        let binary_relative_destination = self.binary_relative_path();
-        let binary_absolute_destination = self.path.join(&binary_relative_destination);
-
         // Every executable in the bundle ships in `usr/bin`.
         for executable in self.settings.executables() {
             let destination = self.path.join("usr/bin").join(executable.file_name());
@@ -54,20 +57,29 @@ impl<'a> AppDirectory<'a> {
 
         // Bundle shared libraries alongside the executable.
         let usr_lib_directory = self.path.join("usr/lib");
-        bundle_shared_libraries(&binary_absolute_destination, &usr_lib_directory)?;
+        bundle_shared_libraries(self.launch.path(), &usr_lib_directory)?;
 
         Ok(())
     }
 
     fn generate_assets(&self) -> crate::Result<()> {
-        generate_icon_files(self.settings, &self.path)?;
         let options = DesktopFileOptions {
             appimage_version: Some(self.settings.version_string().to_string()),
         };
-        generate_desktop_file(self.settings, &self.path, &options)?;
+        if self.launch.is_gui() {
+            // The AppImage's desktop and icon integration belongs to its one
+            // GUI executable, under that executable's own launcher name.
+            install_icon_files(
+                self.settings.icon_files_for(self.launch),
+                self.launch.file_name(),
+                &self.path,
+            )?;
+            generate_desktop_files(self.settings, &self.path, &options)
+                .with_context(|| "Failed to create desktop file")?;
+            self.generate_directory_icon_and_root_icon()?;
+        }
         self.transfer_resource_files()?;
         self.copy_license_file()?;
-        self.generate_directory_icon_and_root_icon()?;
         Ok(())
     }
 
@@ -95,7 +107,7 @@ impl<'a> AppDirectory<'a> {
         let destination =
             dest_dir.join(format!("{}.appdata.xml", self.settings.bundle_identifier()));
 
-        let localizations = self.settings.linux_localizations();
+        let localizations = self.launch.linux_localizations();
         copy_metainfo_with_localizations(
             Path::new(source_path),
             &destination,
@@ -104,26 +116,34 @@ impl<'a> AppDirectory<'a> {
     }
 
     fn binary_relative_path(&self) -> PathBuf {
-        PathBuf::from("usr/bin").join(self.settings.binary_name())
+        PathBuf::from("usr/bin").join(self.launch.file_name())
     }
 
+    /// Symlinks `AppRun` to the resolved entry point, and - only when that
+    /// entry point is a GUI application - the root `.desktop` and icon
+    /// files that desktop integration needs.
     fn setup_entry_points(&self) -> crate::Result<()> {
         let binary_relative_destination = self.binary_relative_path();
 
         common::symlink_file(&binary_relative_destination, &self.path.join("AppRun"))
             .with_context(|| "Failed to create AppRun symlink")?;
 
-        let desktop_filename = format!("{}.desktop", self.settings.binary_name());
-        let desktop_relative_path = PathBuf::from("usr/share/applications").join(&desktop_filename);
+        if self.launch.is_gui() {
+            let desktop_filename = format!("{}.desktop", self.launch.file_name());
+            let desktop_relative_path =
+                PathBuf::from("usr/share/applications").join(&desktop_filename);
 
-        common::symlink_file(&desktop_relative_path, &self.path.join(&desktop_filename))
-            .with_context(|| "Failed to create root .desktop symlink")?;
+            common::symlink_file(&desktop_relative_path, &self.path.join(&desktop_filename))
+                .with_context(|| "Failed to create root .desktop symlink")?;
+        }
 
         Ok(())
     }
 
     fn transfer_resource_files(&self) -> crate::Result<()> {
-        let resource_directory = self.path.join("usr/lib").join(self.settings.binary_name());
+        // Resources live under a package-derived path, not under a binary
+        // name.
+        let resource_directory = self.path.join("usr/lib").join(self.settings.package_name());
         for source_path in self.settings.resource_files() {
             let source_path = source_path?;
             let destination_path = resource_directory.join(common::resource_relpath(&source_path));
@@ -138,7 +158,7 @@ impl<'a> AppDirectory<'a> {
             let destination_path = self
                 .path
                 .join("usr/share/doc")
-                .join(self.settings.binary_name())
+                .join(self.settings.package_name())
                 .join("copyright");
 
             let mut file = common::create_file(&destination_path)?;
@@ -149,9 +169,9 @@ impl<'a> AppDirectory<'a> {
     }
 
     fn generate_directory_icon_and_root_icon(&self) -> crate::Result<()> {
-        let binary_name = self.settings.binary_name();
+        let binary_name = self.launch.file_name();
 
-        for icon_path in self.settings.icon_files() {
+        for icon_path in self.settings.icon_files_for(self.launch) {
             let icon_path = icon_path?;
             if icon_path.extension() == Some(OsStr::new("svg")) {
                 return self.rasterize_svg_icon(&icon_path, binary_name);
@@ -567,6 +587,113 @@ fn parse_icon_directory_area(name: &str) -> Option<u64> {
     let width: u64 = dimensions.next()?.parse().ok()?;
     let height: u64 = dimensions.next()?.parse().ok()?;
     Some(width.saturating_mul(height))
+}
+
+/// The AppDir layout is assembled on hosts that can create the `AppRun` and
+/// desktop symlinks the tests inspect.
+#[cfg(all(test, unix))]
+mod layout_tests {
+    use super::*;
+    use crate::Cli;
+    use clap::Parser;
+    use std::path::Path;
+
+    /// A throwaway package with one binary per name in `bins` plus `bundle`
+    /// as its `[package.metadata.bundle]` table, and the settings read from
+    /// it.  The temporary package is returned so it outlives the settings.
+    fn settings_for(bins: &[&str], bundle: &str) -> (tempfile::TempDir, Settings) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"peer\"\nversion = \"1.2.3\"\nedition = \"2021\"\n\n[workspace]\n",
+        );
+        for name in bins {
+            let relative = format!("src/bin/{name}.rs");
+            std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+            std::fs::write(dir.path().join(&relative), "fn main() {}\n").unwrap();
+            manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = \"{relative}\"\n");
+        }
+        manifest += bundle;
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+
+        let cli = Cli::try_parse_from(["cargo-bundle", "--format", "appimage"]).unwrap();
+        let settings = Settings::new(dir.path().to_path_buf(), &cli).unwrap();
+        (dir, settings)
+    }
+
+    fn bundle(tables: &str) -> String {
+        format!("\n[package.metadata.bundle]\nidentifier = \"com.example.peer\"\n{tables}")
+    }
+
+    /// Stages the AppDir for `settings` and returns it.
+    fn build_app_dir(settings: &Settings) -> AppDirectory<'_> {
+        let context = AppImageContext::new(settings).unwrap();
+        let _ = std::fs::remove_dir_all(&context.package_directory);
+        AppDirectory::build(settings, &context).unwrap()
+    }
+
+    /// The sole GUI executable is the AppImage's launch target: `AppRun`,
+    /// the root `.desktop` symlink and the root icon all point at it, and
+    /// the desktop file is its own.
+    #[test]
+    fn the_gui_executable_owns_apprun_and_the_desktop_integration() {
+        let (_dir, settings) = settings_for(
+            &["app", "helper"],
+            &bundle(
+                "[package.metadata.bundle.executables.app]\ngui = true\n\
+                 [package.metadata.bundle.executables.helper]\n",
+            ),
+        );
+        let directory = build_app_dir(&settings);
+        let root = &directory.path;
+
+        assert_eq!(
+            std::fs::read_link(root.join("AppRun")).unwrap(),
+            Path::new("usr/bin/app")
+        );
+        assert!(root.join("usr/bin/app").is_file());
+        assert!(root.join("usr/bin/helper").is_file());
+
+        assert!(root.join("usr/share/applications/app.desktop").is_file());
+        assert!(
+            !root.join("usr/share/applications/helper.desktop").exists(),
+            "a non-GUI executable must not get a launcher"
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("app.desktop")).unwrap(),
+            Path::new("usr/share/applications/app.desktop")
+        );
+        assert!(
+            !root.join("helper.desktop").exists(),
+            "only the GUI executable is integrated at the AppDir root"
+        );
+    }
+
+    /// A single headless binary is inferred as `AppRun`, and the AppImage
+    /// stays runnable without synthesizing a GUI desktop launcher.
+    #[test]
+    fn a_headless_binary_is_inferred_without_a_desktop_launcher() {
+        let (_dir, settings) = settings_for(
+            &["cli"],
+            &bundle("[package.metadata.bundle.executables.cli]\n"),
+        );
+        let directory = build_app_dir(&settings);
+        let root = &directory.path;
+
+        assert_eq!(
+            std::fs::read_link(root.join("AppRun")).unwrap(),
+            Path::new("usr/bin/cli")
+        );
+        assert!(root.join("usr/bin/cli").is_file());
+        assert!(
+            !root.join("usr/share/applications").exists(),
+            "a headless AppImage has no desktop file"
+        );
+        assert!(!root.join("cli.desktop").exists());
+        assert!(
+            !root.join(".DirIcon").exists(),
+            "no GUI desktop/icon integration is synthesized"
+        );
+    }
 }
 
 #[cfg(test)]

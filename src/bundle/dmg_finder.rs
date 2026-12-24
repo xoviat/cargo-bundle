@@ -77,7 +77,7 @@ pub fn decorate_volume(
         .to_str()
         .with_context(|| "Application bundle name is not valid UTF-8")?;
 
-    let Some(background_path) = settings.osx_dmg_background() else {
+    let Some(background_path) = settings.macos_dmg_background() else {
         return Ok(());
     };
 

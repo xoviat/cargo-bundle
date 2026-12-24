@@ -1,0 +1,40 @@
+[package]
+name = "headless"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture with only non-GUI executables and a service"
+
+# Detach from the repository's workspace so `cargo metadata` can run on this
+# manifest on its own.
+[workspace]
+
+[[bin]]
+name = "headless-cli"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "headlessd"
+path = "src/bin/daemon.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.headless"
+name = "Headless"
+short_description = "A fixture without any application launcher"
+
+# Neither executable is a GUI application: the package has no launcher at
+# all, only the service below.
+[package.metadata.bundle.executables.headless-cli]
+
+[package.metadata.bundle.executables.headlessd]
+
+# A service names its host executable explicitly; nothing is inferred from
+# `gui = false`.
+[package.metadata.bundle.services.headlessd]
+name = "headlessd"
+display_name = "Headless Daemon"
+description = "Runs without a launcher"
+binary = "headlessd"
+start = "auto"
+arguments = "--service"
+restart = "on-failure"
+after = ["network.target"]

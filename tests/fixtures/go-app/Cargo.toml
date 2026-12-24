@@ -23,7 +23,13 @@ path = "cmd/helper/main.go"
 name = "Go App"
 identifier = "com.example.go-app"
 short_description = "A Go application bundled by cargo-bundle"
-bins = ["go-app", "go-helper"]
 
-[package.metadata.bundle.bin.go-helper]
+# A GUI Go application: cargo-bundle links it for Windows with the
+# `windowsgui` subsystem so no console window flashes next to its own.
+[package.metadata.bundle.executables.go-app]
+gui = true
+name = "Go App"
+
+# An ordinary Go CLI, shipped without a launcher.
+[package.metadata.bundle.executables.go-helper]
 short_description = "The Go helper application"

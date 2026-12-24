@@ -21,9 +21,9 @@
 use crate::bundle::{
     Settings, common,
     linux::{
-        DesktopFileOptions, create_file_with_data, generate_desktop_files, generate_icon_files,
-        generate_md5sum, generate_unit_files, install_icon_files, render_maintainer_scripts,
-        tar_and_gzip_dir, total_dir_size,
+        DesktopFileOptions, create_file_with_data, generate_desktop_files, generate_md5sum,
+        generate_unit_files, install_icon_files, render_maintainer_scripts, tar_and_gzip_dir,
+        total_dir_size,
     },
 };
 use anyhow::Context;
@@ -40,9 +40,11 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         "aarch64" => "arm64",
         other => other,
     };
+    // The package identity comes from the Cargo package, never from a
+    // selected executable.
     let package_base_name = format!(
         "{}_{}_{}",
-        settings.binary_name(),
+        settings.package_name(),
         settings.version_string(),
         arch
     );
@@ -65,11 +67,15 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     }
     transfer_resource_files(settings, &data_dir)
         .with_context(|| "Failed to copy resource files")?;
-    generate_icon_files(settings, &data_dir).with_context(|| "Failed to create icon files")?;
-    // GUI executables that configure their own icons get them installed
-    // under their own name.
-    for executable in settings.gui_executables() {
-        if executable.icon().is_some() && executable.file_name() != settings.binary_name() {
+    // Launcher icons are installed under the launcher names of the GUI
+    // executables they belong to.  A bundle without a launcher keeps its
+    // icon set under the package name; no executable is singled out.
+    let gui_executables = settings.gui_executables();
+    if gui_executables.is_empty() {
+        install_icon_files(settings.icon_files(), settings.package_name(), &data_dir)
+            .with_context(|| "Failed to create icon files")?;
+    } else {
+        for executable in gui_executables {
             install_icon_files(
                 settings.icon_files_for(executable),
                 executable.file_name(),
@@ -79,7 +85,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         }
     }
     generate_desktop_files(settings, &data_dir, &DesktopFileOptions::default())
-        .with_context(|| "Failed to create desktop file")?;
+        .with_context(|| "Failed to create desktop files")?;
     generate_unit_files(settings, &data_dir).with_context(|| "Failed to create systemd units")?;
 
     // Generate control files.
@@ -117,6 +123,21 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
     Ok(vec![package_path])
 }
 
+/// The Debian package name: derived from the Cargo package name so the file
+/// name of the `.deb` and the `Package:` field of its control file always
+/// agree, and never from a selected executable.
+fn debian_package_name(settings: &Settings) -> String {
+    settings
+        .package_name()
+        .chars()
+        .map(|character| match character {
+            'a'..='z' | '0'..='9' | '+' | '-' | '.' => character,
+            'A'..='Z' => character.to_ascii_lowercase(),
+            _ => '-',
+        })
+        .collect()
+}
+
 fn generate_control_file(
     settings: &Settings,
     arch: &str,
@@ -127,11 +148,7 @@ fn generate_control_file(
     // https://www.debian.org/doc/debian-policy/ch-controlfields.html
     let dest_path = control_dir.join("control");
     let mut file = common::create_file(&dest_path)?;
-    writeln!(
-        &mut file,
-        "Package: {}",
-        str::replace(settings.bundle_name(), " ", "-").to_ascii_lowercase()
-    )?;
+    writeln!(&mut file, "Package: {}", debian_package_name(settings))?;
     writeln!(&mut file, "Version: {}", settings.version_string())?;
     writeln!(&mut file, "Architecture: {arch}")?;
     // deb Installed-Size is size in bytes / 1024
@@ -203,7 +220,8 @@ fn generate_md5sums(control_dir: &Path, data_dir: &Path) -> crate::Result<()> {
 /// Copy the bundle's resource files into an appropriate directory under the
 /// `data_dir`.
 fn transfer_resource_files(settings: &Settings, data_dir: &Path) -> crate::Result<()> {
-    let resource_dir = data_dir.join("usr/lib").join(settings.binary_name());
+    // Resources live under a package-derived path, not under a binary name.
+    let resource_dir = data_dir.join("usr/lib").join(settings.package_name());
     for src in settings.resource_files() {
         let src = src?;
         let dest = resource_dir.join(common::resource_relpath(&src));

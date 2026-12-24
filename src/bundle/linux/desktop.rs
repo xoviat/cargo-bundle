@@ -144,39 +144,40 @@ fn render_desktop_entry(input: &DesktopEntryInput<'_>) -> String {
     out
 }
 
-/// Generate the application desktop file and store it under the `data_dir`.
-pub fn generate_desktop_file(
-    settings: &Settings,
-    data_dir: &Path,
-    options: &DesktopFileOptions,
-) -> crate::Result<()> {
-    let Some(main_executable) = settings.executables().first() else {
-        return Ok(());
-    };
-    generate_desktop_file_for(settings, data_dir, options, main_executable)
-}
-
 /// Generate one desktop file per GUI executable and store them under the
 /// `data_dir`.
+///
+/// A non-GUI executable gets no application launcher, so it never produces
+/// a `.desktop` file.
 pub fn generate_desktop_files(
     settings: &Settings,
     data_dir: &Path,
     options: &DesktopFileOptions,
 ) -> crate::Result<()> {
+    let mut warned_about_category = false;
     for executable in settings.gui_executables() {
-        generate_desktop_file_for(settings, data_dir, options, executable)?;
+        generate_desktop_file_for(
+            settings,
+            data_dir,
+            options,
+            executable,
+            &mut warned_about_category,
+        )?;
     }
     Ok(())
 }
 
 /// Generate the desktop file of a single GUI executable.
+///
+/// Every GUI executable carries its own launcher metadata: name, comment,
+/// icon, category and its whole `[...executables.<name>.linux]` table.
 fn generate_desktop_file_for(
     settings: &Settings,
     data_dir: &Path,
     options: &DesktopFileOptions,
     executable: &Executable,
+    warned_about_category: &mut bool,
 ) -> crate::Result<()> {
-    let is_main = executable.file_name() == settings.binary_name();
     let bin_name = executable.file_name();
     let desktop_file_name = format!("{bin_name}.desktop");
     let desktop_file_path = data_dir
@@ -185,47 +186,20 @@ fn generate_desktop_file_for(
     let file = &mut common::create_file(&desktop_file_path)?;
 
     // desktop-file-validate and appimagetool both expect a Categories key;
-    // default to Utility when the manifest doesn't set one.
+    // fall back to the bundle-wide category, then to Utility.
     let categories = match executable.category().or_else(|| settings.app_category()) {
         Some(category) => category.gnome_desktop_categories().to_string(),
         None => {
-            if is_main {
+            if !*warned_about_category {
+                *warned_about_category = true;
                 let _ = common::print_warning(
-                    "No category set in bundle settings; defaulting to Categories=Utility; \
-                     in the .desktop file. Set `category` in [package.metadata.bundle] to \
-                     pick a proper one.",
+                    "No category set for a GUI executable; defaulting to Categories=Utility in \
+                     the .desktop file. Set `category` in the executable's table (or in \
+                     [package.metadata.bundle]) to pick a proper one.",
                 );
             }
             "Utility;".to_string()
         }
-    };
-
-    // Bundle-wide settings describe the main application; the other GUI
-    // executables only get their own name, comment, icon and categories.
-    let exec_args = if is_main {
-        settings.linux_exec_args()
-    } else {
-        None
-    };
-    let mime_types: &[String] = if is_main {
-        settings.linux_mime_types()
-    } else {
-        &[]
-    };
-    let localizations = if is_main {
-        settings.linux_localizations()
-    } else {
-        None
-    };
-    let startup_wm_class = if is_main {
-        settings.linux_startup_wm_class()
-    } else {
-        None
-    };
-    let actions = if is_main {
-        settings.linux_desktop_actions()
-    } else {
-        None
     };
 
     let app_name = executable
@@ -236,26 +210,21 @@ fn generate_desktop_file_for(
         .description()
         .filter(|description| !description.is_empty())
         .unwrap_or_else(|| settings.short_description());
-    // Executables with their own icons get them installed under their own
-    // name; the others point at the bundle's icons.
-    let icon_name = if executable.icon().is_some() {
-        bin_name
-    } else {
-        settings.binary_name()
-    };
+    // The launcher icon is installed under the executable's own name.
+    let icon_name = bin_name;
 
     let contents = render_desktop_entry(&DesktopEntryInput {
         bin_name,
         app_name,
         comment,
         categories: Some(&categories),
-        exec_args,
-        use_terminal: settings.linux_use_terminal().unwrap_or(false),
-        mime_types,
-        localizations,
-        startup_wm_class,
+        exec_args: executable.linux_exec_args(),
+        use_terminal: executable.linux_use_terminal(),
+        mime_types: executable.linux_mime_types(),
+        localizations: executable.linux_localizations(),
+        startup_wm_class: executable.linux_startup_wm_class(),
         appimage_version: options.appimage_version.as_deref(),
-        actions,
+        actions: executable.linux_desktop_actions(),
         icon_name,
     });
 
