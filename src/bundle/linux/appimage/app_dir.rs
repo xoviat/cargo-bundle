@@ -589,8 +589,8 @@ fn parse_icon_directory_area(name: &str) -> Option<u64> {
     Some(width.saturating_mul(height))
 }
 
-/// The AppDir layout is assembled on hosts that can create the `AppRun` and
-/// desktop symlinks the tests inspect.
+/// The AppDir layout tests run on unix hosts, where creating the `AppRun`
+/// and desktop symlinks they inspect needs no extra privilege.
 #[cfg(all(test, unix))]
 mod layout_tests {
     use super::*;
@@ -617,6 +617,15 @@ mod layout_tests {
 
         let cli = Cli::try_parse_from(["cargo-bundle", "--format", "appimage"]).unwrap();
         let settings = Settings::new(dir.path().to_path_buf(), &cli).unwrap();
+        // Unit tests run with the repository as their working directory, so
+        // the build outputs resolve into the repository's target directory;
+        // stage the dummy executables where the bundler looks for them.
+        for executable in settings.executables() {
+            if let Some(parent) = executable.path().parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(executable.path(), b"dummy binary content").unwrap();
+        }
         (dir, settings)
     }
 
@@ -624,11 +633,11 @@ mod layout_tests {
         format!("\n[package.metadata.bundle]\nidentifier = \"com.example.peer\"\n{tables}")
     }
 
-    /// Stages the AppDir for `settings` and returns it.
-    fn build_app_dir(settings: &Settings) -> AppDirectory<'_> {
-        let context = AppImageContext::new(settings).unwrap();
+    /// Stages the AppDir for `settings`; `context` is owned by the caller
+    /// so the returned directory can borrow it.
+    fn build_app_dir<'a>(settings: &'a Settings, context: &'a AppImageContext) -> AppDirectory<'a> {
         let _ = std::fs::remove_dir_all(&context.package_directory);
-        AppDirectory::build(settings, &context).unwrap()
+        AppDirectory::build(settings, context).unwrap()
     }
 
     /// The sole GUI executable is the AppImage's launch target: `AppRun`,
@@ -643,7 +652,8 @@ mod layout_tests {
                  [package.metadata.bundle.executables.helper]\n",
             ),
         );
-        let directory = build_app_dir(&settings);
+        let context = AppImageContext::new(&settings).unwrap();
+        let directory = build_app_dir(&settings, &context);
         let root = &directory.path;
 
         assert_eq!(
@@ -676,7 +686,8 @@ mod layout_tests {
             &["cli"],
             &bundle("[package.metadata.bundle.executables.cli]\n"),
         );
-        let directory = build_app_dir(&settings);
+        let context = AppImageContext::new(&settings).unwrap();
+        let directory = build_app_dir(&settings, &context);
         let root = &directory.path;
 
         assert_eq!(

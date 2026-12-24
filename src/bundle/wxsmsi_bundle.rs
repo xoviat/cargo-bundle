@@ -1338,7 +1338,11 @@ mod tests {
     #[test]
     fn license_rtf_carries_the_standard_licenses_named_by_cargo_toml() {
         let settings = fixture_settings_in("msi-upgrade-code");
-        let rtf_path = settings.project_out_directory().join("License.rtf");
+        // Every unit test resolves the same output directory, and generating
+        // a WiX document writes `License.rtf` there; use a private path so a
+        // concurrent test cannot truncate the file under us.
+        let output = tempfile::tempdir().unwrap();
+        let rtf_path = output.path().join("License.rtf");
         generate_license_rtf(&rtf_path, &settings).unwrap();
         let rtf = std::fs::read_to_string(&rtf_path).unwrap();
         assert!(rtf.starts_with("{\\rtf1\\ansi"), "{rtf}");
