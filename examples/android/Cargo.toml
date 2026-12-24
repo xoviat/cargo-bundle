@@ -1,0 +1,77 @@
+[package]
+name = "android-demo"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example NativeActivity package for cargo-bundle's apk format"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+# The NativeActivity shared library that actually ships inside the APK.
+# Build it for a device architecture:
+#
+#   cargo build --target aarch64-linux-android --release --lib
+#
+# and package it with:
+#
+#   cargo bundle --format apk --target aarch64-linux-android --release \
+#     --binary-path target/aarch64-linux-android/release/libandroid_native.so
+#
+# (An APK carries exactly one executable - the library - so `--binary-path`
+# supplies it instead of the compiler output of the `[[bin]]` target below.)
+# The library's name is independent of the bin target's: only the
+# `--binary-path` file name decides the `lib<name>.so` that ships.
+[lib]
+name = "android_native"
+crate-type = ["cdylib"]
+
+# The selected executable.  Its presence in
+# `[package.metadata.bundle.executables]` opts it into the bundle; the
+# `apk` format then requires exactly one GUI executable.
+[[bin]]
+name = "android-demo"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+name = "Android Demo"
+# The bundle identifier becomes the Android package name, which must be a
+# valid Android package name: reverse-DNS, and no hyphens (bundle
+# identifiers may contain them, Android package names may not).
+identifier = "com.example.androiddemo"
+# The largest PNG in the icon set becomes the launcher icon.
+icon = ["icon32x32.png", "icon128x128.png"]
+# Bundle-wide resources: in an APK they are stored under `assets/` (the
+# `assets/` prefix is added by the APK format, so declare the path without
+# it); other formats copy them to their own resource directory.
+resources = ["greeting.txt"]
+category = "Utility"
+short_description = "An example of cargo-bundle's Android packaging options"
+long_description = """
+A NativeActivity package: the manifest declares the android version
+code, SDK levels and permissions, and the APK is signed with a key
+configured in the android table.
+"""
+
+[package.metadata.bundle.executables.android-demo]
+gui = true
+name = "Android Demo"
+short_description = "An example of cargo-bundle's Android packaging options"
+
+[package.metadata.bundle.android]
+# `android:versionCode`: an integer that must increase with every release
+# (defaults to 1).
+version_code = 1
+min_sdk = 24
+target_sdk = 35
+permissions = [
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+]
+# PEM file with the private key and certificate used to sign the APK.
+# Supply this file - keep the key in CI secrets, never in version control -
+# or remove the line to build an unsigned APK: cargo-bundle then warns that
+# the artifact cannot be installed.
+signing_key = "release-signing.pem"

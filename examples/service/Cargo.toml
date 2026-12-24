@@ -25,16 +25,48 @@ A minimal Windows service used to verify cargo-bundle's MSI service tables
 must stop it before replacing files and start it again afterwards.
 """
 
-# A service host is an ordinary non-GUI executable: service registration is
-# configured separately and is never inferred from `gui`.
-[package.metadata.bundle.executables.service-example]
+# No `[package.metadata.bundle.executables]` table exists here: a package
+# with no executable tables and exactly one Cargo binary target selects that
+# target implicitly, as a non-GUI executable.  (The service below still
+# names it explicitly - service registration is configured separately and is
+# never inferred from `gui`.)  Packages with several binaries must declare
+# their tables explicitly; see `examples/suite`.
 
 # This becomes a ServiceInstall / ServiceControl row in the generated MSI,
 # so installing (and upgrading) the package must stop and start a real
 # service.  `binary` names the executable that hosts it.
+#
+# The `msi` and `wxsmsi` formats turn this table into a Windows service;
+# `deb` turns the same table into a systemd unit (Linux-only keys such as
+# `restart`/`wanted_by` are shown in `examples/suite`).
 [package.metadata.bundle.services.example]
 name = "CargoBundleExampleService"
 display_name = "Cargo Bundle Example Service"
 description = "Exercises ServiceInstall, StopServices and StartServices"
 binary = "service-example"
-start = "auto"
+start = "auto"                 # "auto" (default), "demand" or "disabled"
+type = "ownProcess"            # "ownProcess" (default) or "shareProcess"
+error_control = "normal"       # "ignore", "normal" (default) or "critical"
+account = "LocalSystem"        # account the service runs as
+dependencies = ["RpcSs"]       # started before this service; `+Group` for
+                               # a load-order group
+arguments = "--service"        # passed to the service executable
+interactive = false            # may it interact with the desktop?
+vital = true                   # fail the install if installation fails
+wait = true                    # wait for the requested state to be reached
+# Start/stop/delete at install and uninstall time; these are the defaults,
+# spelled out so every ServiceControl event is visible.  The installer must
+# stop the service before replacing files and start it again afterwards.
+start_on_install = true
+stop_on_install = true
+start_on_uninstall = false
+stop_on_uninstall = true
+remove_on_install = false
+remove_on_uninstall = true
+# `password = "..."` and `load_order_group = "..."` are the remaining
+# Windows-only keys: keep the password in CI secrets, and only join a
+# load-order group your service actually belongs to.
+# The Linux-only keys (`restart`, `enable`, `wanted_by`, `after`,
+# `requires`, `wants`) would configure the systemd unit that `deb` writes;
+# this example's source talks to the Windows Service Control Manager, so
+# build it as `msi`/`wxsmsi`.

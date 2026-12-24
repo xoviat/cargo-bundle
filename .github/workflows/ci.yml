@@ -19,12 +19,35 @@ jobs:
       - name: Run tests
         run: cargo test --all-features --verbose --all-targets
       # The examples are standalone crates outside this workspace, so the
-      # root build/test steps never touch them.
+      # root build/test steps never touch them.  (`go-app` and `mixed` are
+      # Go packages and cannot be built with `cargo build`; they are bundled
+      # in a step below.)
       - name: Build the standalone example crates
-        run: cargo build --manifest-path examples/hello/Cargo.toml && cargo build --manifest-path examples/goodbye/Cargo.toml
+        shell: bash
+        run: |
+          for example in hello goodbye suite headless example-target macos signing android ios; do
+            echo "== examples/$example"
+            cargo build --manifest-path "examples/$example/Cargo.toml"
+          done
       - name: Build the Windows service example
         if: matrix.os == 'windows-latest'
         run: cargo build --manifest-path examples/service/Cargo.toml
+      # Bundle the Go examples for real: `cargo bundle` runs `go build` for
+      # their targets.  Skipped when the Go compiler is unavailable, as the
+      # Go integration tests are.
+      - name: Bundle the Go examples
+        shell: bash
+        run: |
+          if ! command -v go >/dev/null 2>&1; then
+            echo "Go is not installed; skipping the Go examples"
+            exit 0
+          fi
+          (cd examples/go-app && cargo run --quiet --all-features --manifest-path ../../Cargo.toml -- bundle --format deb)
+          # A `deb` built on Windows looks for the Rust binary's extensionless
+          # name, which `cargo build` never produces there (see
+          # `tests/mixed_app.rs`), so the mixed example uses `msi` on Windows.
+          if [ "$RUNNER_OS" = "Windows" ]; then format=msi; else format=deb; fi
+          (cd examples/mixed && cargo run --quiet --all-features --manifest-path ../../Cargo.toml -- bundle --format "$format")
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -41,4 +64,8 @@ jobs:
       - run: rustup component add rustfmt
       - run: cargo fmt --all -- --check
       - name: Check example crate formatting
-        run: cargo fmt --manifest-path examples/hello/Cargo.toml -- --check && cargo fmt --manifest-path examples/goodbye/Cargo.toml -- --check && cargo fmt --manifest-path examples/service/Cargo.toml -- --check
+        shell: bash
+        run: |
+          for example in hello goodbye service suite headless example-target macos signing android ios; do
+            cargo fmt --manifest-path "examples/$example/Cargo.toml" -- --check
+          done

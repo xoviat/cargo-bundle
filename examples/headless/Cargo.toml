@@ -1,0 +1,62 @@
+[package]
+name = "acme-tools"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example of a headless bundle whose launch entry point is configured explicitly"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+[[bin]]
+name = "acme-cli"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "acme-convert"
+path = "src/bin/convert.rs"
+
+[package.metadata.bundle]
+name = "Acme Tools"
+identifier = "com.example.acme.tools"
+short_description = "Headless Acme command-line tools"
+long_description = """
+A package whose executables are all non-GUI: no `.desktop` file, no Start
+Menu entry and no Desktop shortcut is generated.  Formats that need a
+single launch entry point (`.app`/DMG and AppImage) get one from the
+`entrypoint` keys below, and the resulting bundle is marked headless
+(`LSBackgroundOnly` on macOS, no synthesized desktop launcher for the
+AppImage).
+"""
+
+# Neither executable sets `gui`, so both default to `false`: the package
+# gets no application launcher at all.  An empty table is valid and ships a
+# non-GUI executable with defaults.
+[package.metadata.bundle.executables.acme-cli]
+
+[package.metadata.bundle.executables.acme-convert]
+
+# No `icon` is configured: without a launcher there is nothing to icon.
+
+# ---------------------------------------------------------------------------
+# Entry points.
+#
+# A single-application container (`.app`/DMG, AppImage) must resolve one
+# launch target.  With no GUI executable and several selected executables,
+# `entrypoint` is required and must name one of them; the app is then marked
+# headless.  With one GUI executable it is that executable, and with a single
+# selected executable it is inferred - so `entrypoint` is optional there.
+# ---------------------------------------------------------------------------
+[package.metadata.bundle.macos]
+entrypoint = "acme-cli"
+
+[package.metadata.bundle.appimage]
+entrypoint = "acme-cli"
+# SquashFS codec of the AppImage: "gzip" (default), "lz4", "lzo" or "none".
+compression = "lz4"
+
+# Format notes: `deb`, `rpm`, `msi`, `wxsmsi`, `osx`, `dmg` and `appimage`
+# all build this selection.  `exe` (and `ios`/`apk`) require exactly one
+# executable, so they reject it.

@@ -1,0 +1,81 @@
+[package]
+name = "signed-demo"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example of cargo-bundle's Apple, Windows and Linux code-signing tables"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+#
+# This example configures *all three* signing tables at once so every key is
+# visible.  Each table only activates for its own platform's formats, and
+# every one of them needs secrets that must never be committed to version
+# control - so out of the box this package parses and builds, but
+# `cargo bundle` fails until you either supply the secrets or delete the
+# tables you do not use:
+#
+#   * `[apple_signing]`  - `osx`, `dmg`, `ios`, `ipa`.  Signed in-process
+#     with the pure-Rust `apple-codesign` library (no `codesign` executable
+#     is spawned); the `.app` is signed before DMG creation and the DMG
+#     itself afterwards.  It does not notarize.  Export the Developer ID
+#     certificate and key from Keychain Access as a `.p12`, keep it and its
+#     password in CI secrets, and never modify a signed artifact afterwards.
+#   * `[windows_signing]` - `msi`, `wxsmsi`, `exe`.  Authenticode signing
+#     with a PKCS#12 certificate.  Not enabled by default: it requires
+#     cargo-bundle to be built with `cargo install cargo-bundle --features
+#     windows-signing`, which links GPL-3.0-or-later code.  Supplying this
+#     table to a cargo-bundle without that feature is an error rather than
+#     a silently unsigned artifact.
+#   * `[linux_signing]`  - `deb`, `rpm`, `appimage`.  Keyless Sigstore
+#     signing: `identity_token_env` names an environment variable holding a
+#     fresh OIDC token (normally from your CI provider).  Each artifact
+#     gains an adjacent `<artifact>.sigstore.json` bundle; the artifact
+#     itself is unchanged, so publish the sidecar with it.
+#
+# The iOS provisioning profile used by `--format ipa` is the same
+# `apple_signing.provisioning_profile` key; see `examples/ios`.
+[workspace]
+
+[[bin]]
+name = "signed-demo"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+name = "Signed Demo"
+identifier = "com.example.signed"
+icon = ["icon.svg"]
+category = "Utility"
+short_description = "An example of cargo-bundle's code-signing options"
+long_description = """
+A single-GUI-executable package carrying the apple_signing,
+windows_signing and linux_signing tables.
+"""
+
+[package.metadata.bundle.executables.signed-demo]
+gui = true
+name = "Signed Demo"
+short_description = "An example of cargo-bundle's code-signing options"
+
+[package.metadata.bundle.apple_signing]
+p12 = "secrets/developer-id.p12"
+# The `.p12` password, read from this environment variable; when the key is
+# omitted the file is treated as passwordless.
+password_env = "APPLE_SIGNING_PASSWORD"
+# Entitlements embedded in the Apple code signature.
+entitlements = "packaging/entitlements.plist"
+hardened_runtime = true
+# Optional RFC 3161 timestamp service.
+timestamp_url = "https://timestamp.example.com"
+# Embedded before signing so the signature seals it (macOS and iOS).
+provisioning_profile = "profiles/app.provisionprofile"
+
+[package.metadata.bundle.windows_signing]
+certificate_path = "secrets/publisher.p12"
+certificate_password_env = "WINDOWS_CERTIFICATE_PASSWORD"
+timestamp_url = "https://timestamp.example.com"
+
+[package.metadata.bundle.linux_signing]
+# Environment variable holding the OIDC identity token for Sigstore.
+identity_token_env = "SIGSTORE_ID_TOKEN"

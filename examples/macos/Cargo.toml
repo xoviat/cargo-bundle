@@ -1,0 +1,67 @@
+[package]
+name = "macos-demo"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example of the full set of macOS packaging options"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+[package.metadata.bundle]
+name = "MacOS Demo"
+identifier = "com.example.macos-demo"
+icon = ["icon.svg"]
+category = "Utility"
+short_description = "An example of cargo-bundle's macOS packaging options"
+long_description = """
+A single-GUI-executable package that configures every key of the
+`[package.metadata.bundle.macos]` table: frameworks, plugins, the minimum
+system version, URL schemes, extra Info.plist fragments, per-locale
+InfoPlist.strings, a DMG background and an explicit launch entry point.
+Build it with `cargo bundle --format osx` or `--format dmg` on macOS.
+"""
+
+# A single GUI executable: it is the `.app`'s `CFBundleExecutable` by
+# inference, and every GUI-capable format accepts this selection.
+[package.metadata.bundle.executables.macos-demo]
+gui = true
+name = "MacOS Demo"
+short_description = "An example of cargo-bundle's macOS packaging options"
+
+[package.metadata.bundle.macos]
+# Frameworks to copy into `Contents/Frameworks/`.  A bare name is searched
+# in the standard locations (`~/Library/Frameworks`, `/Library/Frameworks`,
+# `/Network/Library/Frameworks`, `/System/Library/Frameworks`); a string
+# ending in `.framework` is a path (relative to the project or absolute)
+# copied verbatim - here a vendored framework.  Linking and the rpath remain
+# your responsibility; cargo-bundle adds
+# `@executable_path/../Frameworks` to each shipped executable when
+# frameworks were copied.  (Locating `WebKit` needs macOS, so
+# `--format osx`/`dmg` are macOS-only anyway.)
+frameworks = ["WebKit", "vendor/ExampleKit.framework"]
+# Paths copied into `Contents/PlugIns/`.
+plugins = ["plugins/NotificationSync.plugin"]
+minimum_system_version = "12.0"
+# URL schemes the application handles (`CFBundleURLTypes`).
+url_schemes = ["macos-demo", "acme"]
+# Files whose contents are appended to `Info.plist`.
+info_plist_exts = ["packaging/extra-info-plist.plist"]
+# The DMG's Finder window background: an SVG whose `app` and `applications`
+# ids anchor the icons cargo-bundle drags into place.
+dmg_background = "dmg-background.svg"
+# The executable `.app`/DMG launches.  Optional here - the sole GUI
+# executable is inferred - but shown explicitly: when it is set it must name
+# that same executable.  With no GUI executable and several selected
+# executables it becomes required; see `examples/headless`.
+entrypoint = "macos-demo"
+# Per-locale `*.lproj/InfoPlist.strings` entries.  (Keep these tables last:
+# in TOML a `[table]` header owns every key that follows it.)
+[package.metadata.bundle.macos.localizations.fr]
+CFBundleDisplayName = "Démo macOS"
+NSHumanReadableCopyright = "Copyright (C) 2025 the MacOS Demo authors"
+
+[package.metadata.bundle.macos.localizations.de]
+CFBundleDisplayName = "macOS-Demo"

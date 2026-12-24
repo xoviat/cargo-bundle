@@ -1,0 +1,6 @@
+Welcome to the Acme Suite.
+
+This file is a bundle-wide resource: it is declared in
+`[package.metadata.bundle] resources` and lands under a package-derived
+path in the bundle (`usr/lib/acme-suite` on Debian, `Contents/Resources`
+in a `.app`), never under a binary name.

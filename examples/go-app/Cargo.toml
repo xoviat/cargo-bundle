@@ -1,0 +1,55 @@
+[package]
+name = "go-app"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example Go application bundled through Cargo metadata"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.  A Go project
+# uses the same `Cargo.toml` package and `[package.metadata.bundle]`
+# metadata as a Rust project, plus a normal `go.mod`.
+#
+# Install Go on `PATH`, or set the `GO` environment variable to select a
+# different Go compiler executable.
+[workspace]
+
+# Each Go main package is declared as a `[[bin]]` target whose `path` names
+# a `.go` file in that package.  For every selected target with a `.go`
+# source, `cargo bundle` runs `go build` (in the source file's parent
+# directory, so all `.go` files of that main package are included) instead
+# of `cargo build`.  `--target` is translated to Go's `GOOS`/`GOARCH`.
+[[bin]]
+name = "go-app"
+path = "main.go"
+
+[[bin]]
+name = "go-tool"
+path = "cmd/tool/main.go"
+
+[package.metadata.bundle]
+name = "Go App"
+identifier = "com.example.go-app"
+icon = ["icon.svg"]
+category = "Utility"
+short_description = "An example of a Go application bundled by cargo-bundle"
+long_description = """
+A pure Go package: both executables are built with `go build`, and the
+GUI executable is linked for Windows with the `windowsgui` subsystem so no
+console window flashes next to its own window.
+"""
+
+# A GUI Go application.  `gui = true` gives it a launcher of its own and -
+# when a release build targets Windows - cargo-bundle links it with
+# `-ldflags=-H=windowsgui`.  Non-GUI executables keep the console
+# subsystem.
+[package.metadata.bundle.executables.go-app]
+gui = true
+name = "Go App"
+short_description = "An example of a Go application bundled by cargo-bundle"
+
+# An ordinary Go CLI: no launcher.  Cargo feature flags are not applicable
+# to Go targets and are rejected.
+[package.metadata.bundle.executables.go-tool]
+short_description = "The Go tool companion"

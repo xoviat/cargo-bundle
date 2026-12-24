@@ -1,0 +1,40 @@
+[package]
+name = "mixed-app"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example of a bundle with both Rust and Go executables"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.  A mixed
+# bundle needs `go.mod` for its Go half; the Rust half builds with Cargo as
+# usual, and each selected target is built by its own compiler.
+[workspace]
+
+[[bin]]
+name = "mixed-rust"
+path = "src/main.rs"
+
+[[bin]]
+name = "mixed-go"
+path = "cmd/helper/main.go"
+
+[package.metadata.bundle]
+name = "Mixed App"
+identifier = "com.example.mixed-app"
+short_description = "An example of a mixed Rust and Go bundle"
+long_description = """
+Two peer executables, one per language: `mixed-rust` is built with
+`cargo build`, `mixed-go` with `go build`, and the output layout
+(`target/debug`, `target/release`, target-triple directories and universal
+macOS binaries) is preserved for both.
+"""
+
+# Two peer executables, one per language: neither has any special status,
+# and each carries its own launcher metadata.
+[package.metadata.bundle.executables.mixed-rust]
+short_description = "The Rust half of a mixed-language bundle"
+
+[package.metadata.bundle.executables.mixed-go]
+short_description = "The Go half of a mixed-language bundle"

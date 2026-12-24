@@ -1,0 +1,54 @@
+[package]
+name = "example-targets"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example of bundling Cargo example targets instead of binaries"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+# An ordinary binary target that is deliberately *not* shipped: there is no
+# separate `bins` list to opt out of - presence in the
+# `[package.metadata.bundle.executables]` map opts a target in, so this one
+# is simply never built or packaged.
+[[bin]]
+name = "host-tool"
+path = "src/bin/tool.rs"
+
+# Two Cargo example targets, built into the examples output directory
+# (`target/<profile>/examples/<name>`) rather than next to the binaries.
+[[example]]
+name = "demo"
+path = "examples/demo.rs"
+
+[[example]]
+name = "demo-report"
+path = "examples/demo-report.rs"
+
+[package.metadata.bundle]
+name = "Demo"
+identifier = "com.example.demo"
+icon = ["icon.svg"]
+category = "Utility"
+short_description = "An application built from a Cargo example target"
+long_description = """
+Selects two `[[example]]` targets with `kind = "example"` while leaving
+the package's binary target unselected.
+"""
+
+# `kind = "example"` resolves the name against the package's Cargo example
+# targets.  Unknown targets fail while the settings are read.
+[package.metadata.bundle.executables.demo]
+kind = "example"
+gui = true
+name = "Demo"
+short_description = "The demo application"
+
+# An example target can be non-GUI as well: it then ships without a
+# launcher, exactly like a non-GUI binary.
+[package.metadata.bundle.executables.demo-report]
+kind = "example"
+short_description = "The demo report writer"

@@ -34,3 +34,13 @@ short_description = "An example of a bundled application"
 
 [package.metadata.bundle.macos]
 dmg_background = "dmg-background.svg"
+
+# Windows Installer options, read by both the `msi` and `wxsmsi` formats.
+# `elevate = false` writes a per-user install (`ALLUSERS` unset) that never
+# shows a UAC prompt.  That is sensible for this bundle, which installs no
+# services: a per-user install cannot carry them, so service-bearing
+# packages must keep the default of `elevate = true` (see `examples/suite`).
+# An unset `upgrade_code` derives its GUID from the package name and
+# authors, which keeps it stable across releases while those stay fixed.
+[package.metadata.bundle.msi]
+elevate = false

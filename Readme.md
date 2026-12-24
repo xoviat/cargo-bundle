@@ -211,7 +211,7 @@ compression = "lz4"
 # entrypoint = "acme-cli"   # only needed in ambiguous headless cases
 
 [package.metadata.bundle.macos]
-frameworks = ["WebKit.framework"]
+frameworks = ["WebKit"]
 minimum_system_version = "12.0"
 # entrypoint = "acme"       # optional; see inference rules
 
@@ -586,6 +586,10 @@ comes from your CI provider's OIDC integration.
 * note: Github Actions and Bitbucket Pipelines both have Apple MacOS build runners/containers available to use for free
 
 ## Examples
+
+Runnable example projects covering every manifest option, format and
+command-line flag live in [`examples/`](examples/README.md); the snippets
+below are extracts from them.
 
 ### Several peer executables, launchers and a service
 

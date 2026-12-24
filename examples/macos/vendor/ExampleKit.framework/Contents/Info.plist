@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- A vendored framework: the `frameworks` entry
+       `vendor/ExampleKit.framework` copies this directory into
+       `Contents/Frameworks/`.  A real framework also carries its binary in
+       `Versions/A/ExampleKit`; copying is all cargo-bundle does - linking
+       and the rpath stay your responsibility. -->
+  <key>CFBundleIdentifier</key>
+  <string>com.example.ExampleKit</string>
+  <key>CFBundleName</key>
+  <string>ExampleKit</string>
+  <key>CFBundlePackageType</key>
+  <string>FWWK</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+</dict>
+</plist>

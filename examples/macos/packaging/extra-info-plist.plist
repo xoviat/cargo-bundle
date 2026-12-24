@@ -1,0 +1,12 @@
+<!--
+  Appended verbatim inside the `<dict>` of `Contents/Info.plist` by the
+  `info_plist_exts` entry of the manifest, so it is a fragment of key /
+  value pairs rather than a complete plist document.
+-->
+<key>NSHumanReadableCopyright</key>
+<string>Copyright (C) 2025 the MacOS Demo authors</string>
+<key>LSEnvironment</key>
+<dict>
+  <key>MACOS_DEMO_MODE</key>
+  <string>example</string>
+</dict>

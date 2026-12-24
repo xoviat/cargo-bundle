@@ -1,0 +1,205 @@
+[package]
+name = "acme-suite"
+version = "0.1.0"
+authors = ["George Burton <burtonageo@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Example of a package with several peer executables, launchers and a service"
+edition = "2021"
+publish = false
+
+# Standalone crate: not part of the cargo-bundle workspace.
+[workspace]
+
+# A package contains a set of *peer* executables.  Every executable is built
+# by its own compiler invocation and packaged next to the others; no one of
+# them is "main", "primary" or "default".  Presence in the
+# `[package.metadata.bundle.executables]` map below opts a target into the
+# bundle, so declaration order here has no effect on selection.
+[[bin]]
+name = "acme"
+path = "src/bin/acme.rs"
+
+[[bin]]
+name = "acme-admin"
+path = "src/bin/admin.rs"
+
+[[bin]]
+name = "acme-cli"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "acmed"
+path = "src/bin/daemon.rs"
+
+[package.metadata.bundle]
+name = "Acme Suite"
+identifier = "com.example.acme"
+# Overrides the Cargo package version for the generated artifact (the
+# package version above is used when this key is absent).
+version = "1.4.0"
+copyright = "Copyright (C) 2025 the Acme Suite authors"
+# Bundle-wide defaults: shared icon set and launcher metadata that
+# executables without their own `icon`/`category` inherit.
+icon = ["icons/acme.svg"]
+category = "Utility"
+short_description = "The Acme application suite"
+long_description = """
+An example of a cargo-bundle package with several peer executables:
+a GUI application, a GUI administration tool with a Desktop shortcut,
+a plain command-line tool and a background daemon that hosts a service.
+Each executable carries its own launcher metadata, and the package
+declares per-platform packaging options, resources and a service.
+"""
+
+# Files, directories and globs copied into the bundle's resource area.
+# Resources are bundle-wide: they land under package-derived paths, never
+# under a binary name.
+resources = ["assets", "templates/*.tmpl"]
+
+# ---------------------------------------------------------------------------
+# Executables: each table declares one executable to ship.  An empty table
+# is valid and includes a non-GUI executable with defaults.
+# ---------------------------------------------------------------------------
+
+# A GUI application.  `gui = true` makes it eligible for its own launcher: a
+# `.desktop` file on Linux and Start Menu (plus opt-in Desktop) shortcuts on
+# Windows.  It inherits the bundle-wide `icon` and `category`.
+[package.metadata.bundle.executables.acme]
+gui = true
+name = "Acme"
+short_description = "The Acme application"
+desktop_shortcut = true
+
+# A second GUI application with its own complete launcher settings: the
+# per-executable `icon` and `category` override the bundle-wide defaults.
+# `desktop_shortcut` is opt-in per executable and requires `gui = true`.
+[package.metadata.bundle.executables.acme-admin]
+gui = true
+name = "Acme Administration"
+short_description = "Administer Acme installations"
+category = "Developer Tool"
+icon = ["icons/acme-admin.svg"]
+
+# Per-launcher FreeDesktop settings.  These never leak to another
+# executable: `acme-admin` carries its own complete set below.
+[package.metadata.bundle.executables.acme.linux]
+exec_args = "%F"
+mime_types = ["application/x-acme"]
+use_terminal = false
+startup_wm_class = "acme"
+
+# `[Desktop Action <id>]` groups.  `Name` is required; `Exec` falls back to
+# this executable when omitted.
+[package.metadata.bundle.executables.acme.linux.desktop_actions.new-window]
+Name = "New Window"
+Exec = "acme --new-window"
+NameLocalized = { fr = "Nouvelle fenêtre", de = "Neues Fenster" }
+
+[package.metadata.bundle.executables.acme.linux.desktop_actions.open]
+Name = "Open File"
+Icon = "document-open"
+
+# Per-locale translations of the `.desktop` keys.  `Keywords` accepts a
+# semicolon-separated string or a TOML list; the unlocalized `Name` and
+# `Comment` come from the executable's `name`/`short_description`.
+[package.metadata.bundle.executables.acme.linux.localizations.fr]
+Name = "Acme"
+Comment = "L'application Acme"
+GenericName = "Éditeur de projets"
+Keywords = ["projet", "acme"]
+
+[package.metadata.bundle.executables.acme.linux.localizations.de]
+Name = "Acme"
+Comment = "Die Acme-Anwendung"
+Keywords = "projekt;acme"
+
+# The administration tool runs in a terminal, so its launcher says so.
+[package.metadata.bundle.executables.acme-admin.linux]
+use_terminal = true
+mime_types = ["application/x-acme-admin"]
+startup_wm_class = "acme-admin"
+
+# A non-GUI executable ships without any application launcher at all.
+[package.metadata.bundle.executables.acme-cli]
+
+# The daemon is non-GUI too; service registration is configured explicitly
+# in the `services` table below and is never inferred from `gui`.
+[package.metadata.bundle.executables.acmed]
+
+# ---------------------------------------------------------------------------
+# Services.  `<key>` is a local identifier used to generate installer rows,
+# elements and unit file names, and is the default service name.  The `msi`
+# and `wxsmsi` formats install a Windows service, `deb` a systemd unit.
+# ---------------------------------------------------------------------------
+[package.metadata.bundle.services.acmed]
+# `binary` is required and must name an executable selected for this bundle.
+binary = "acmed"
+name = "acmed"
+display_name = "Acme Daemon"
+description = "Processes Acme jobs in the background"
+arguments = "--service"
+start = "auto" # "auto" (default), "demand" or "disabled"
+
+# Windows-only fields.  They become `ServiceInstall` / `ServiceControl`
+# rows in the generated MSI.
+type = "ownProcess"         # "ownProcess" (default) or "shareProcess"
+error_control = "normal"    # "ignore", "normal" (default) or "critical"
+account = "LocalSystem"     # Windows account syntax; systemd maps it to `User=`
+dependencies = ["RpcSs"]    # services, or `+Group`, started before this one
+load_order_group = "NetworkProvider"
+interactive = false
+vital = true                # fail the install if the service cannot be installed
+wait = true                 # wait for the service to reach the requested state
+# This example's daemon is a plain program rather than a real service host
+# (see `examples/service` for one that speaks the Windows service protocol),
+# so the installer must not try to start it.  Set `start_on_install` back to
+# its default of `true` when your binary can serve the control manager.
+start_on_install = false
+stop_on_install = true
+start_on_uninstall = false
+stop_on_uninstall = true
+remove_on_install = false
+remove_on_uninstall = true
+# `password = "..."` belongs in CI secrets, never in a manifest in version
+# control.
+
+# Linux-only fields.  They become the `[Service]` / `[Install]` keys of the
+# systemd unit written into the `deb` package.
+restart = "on-failure"          # "no", "on-success", "on-failure", ... "always"
+enable = true                   # `systemctl enable` at install time
+wanted_by = ["multi-user.target"]
+after = ["network.target"]
+requires = ["network.target"]
+wants = ["network-online.target"]
+
+# ---------------------------------------------------------------------------
+# Per-platform packaging tables.
+# ---------------------------------------------------------------------------
+
+# Extra `Depends:` entries of the generated Debian package.
+[package.metadata.bundle.deb]
+depends = ["libssl3"]
+
+# Windows Installer options, read by both `msi` and `wxsmsi`.
+[package.metadata.bundle.msi]
+# The product line's `UpgradeCode`: Windows Installer matches on it when it
+# looks for an installed version to upgrade.  Any UUID spelling is accepted.
+# When unset the GUID is derived from the package name and authors; once set
+# it must never change, or new versions install side by side instead of
+# upgrading.
+upgrade_code = "6f9619ff-8b86-d011-b42d-00c04fc964ff"
+# `elevate = true` (the default) writes a per-machine install (`ALLUSERS=1`)
+# with a UAC prompt.  `elevate = false` writes a per-user install that never
+# prompts, but a per-user install cannot carry services - and this bundle
+# installs one - so it must stay `true` here.
+elevate = true
+
+# Format notes for this selection:
+#   * `deb`, `rpm`, `msi` and `wxsmsi` build it: any number of GUI and
+#     non-GUI executables, one launcher each, plus the service.
+#   * `osx`/`dmg`/`appimage` allow at most one GUI executable, and `exe`,
+#     `ios`, `ipa` and `apk` require exactly one executable, so they reject
+#     this selection up front with an actionable error.
+#   * `rpm` ignores the `services` table with a warning (systemd units are
+#     written by `deb`); `desktop_shortcut` is honoured by `msi`/`wxsmsi`
+#     only and warns elsewhere.
