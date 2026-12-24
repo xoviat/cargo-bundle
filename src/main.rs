@@ -219,17 +219,7 @@ fn build_go_target(settings: &Settings, triple: Option<&str>) -> crate::Result<(
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut go =
-            process::Command::new(env::var_os("GO").unwrap_or_else(|| OsString::from("go")));
-        go.current_dir(source_dir)
-            .arg("build")
-            .arg("-o")
-            .arg(output_path)
-            .arg(".");
-        if let Some(triple) = triple {
-            let (goos, goarch) = go_target_environment(triple)?;
-            go.env("GOOS", goos).env("GOARCH", goarch);
-        }
+        let mut go = go_build_command(executable.is_gui(), source_dir, output_path, triple)?;
         let status = go.status().map_err(|error| {
             anyhow::anyhow!(
                 "Failed to run `go build` for `{}`: {error}",
@@ -244,6 +234,51 @@ fn build_go_target(settings: &Settings, triple: Option<&str>) -> crate::Result<(
         }
     }
     Ok(())
+}
+
+/// The `go build` invocation for one executable, cross-compiling for
+/// `triple` when one was requested.
+fn go_build_command(
+    is_gui: bool,
+    source_dir: &Path,
+    output_path: &Path,
+    triple: Option<&str>,
+) -> crate::Result<process::Command> {
+    let target = triple.map(go_target_environment).transpose()?;
+    let goos = target.map(|(goos, _)| goos).unwrap_or_else(host_go_os);
+    let mut go = process::Command::new(env::var_os("GO").unwrap_or_else(|| OsString::from("go")));
+    go.current_dir(source_dir)
+        .arg("build")
+        .arg("-o")
+        .arg(output_path);
+    if let Some(flags) = go_linker_flags(is_gui, goos) {
+        go.arg(format!("-ldflags={flags}"));
+    }
+    // The package argument comes last, after every build flag.
+    go.arg(".");
+    if let Some((goos, goarch)) = target {
+        go.env("GOOS", goos).env("GOARCH", goarch);
+    }
+    Ok(go)
+}
+
+/// The `go build` linker flags an executable needs, or `None` when the
+/// defaults are right.
+///
+/// Go defaults to a console subsystem binary, so a GUI application built
+/// for Windows would flash a console window next to its own window.  The
+/// Go toolchain spells the subsystem flag `-H windowsgui`; without it the
+/// program still runs, but it is a console application.
+fn go_linker_flags(is_gui: bool, goos: &str) -> Option<&'static str> {
+    (is_gui && goos == "windows").then_some("-H=windowsgui")
+}
+
+/// The Go OS name of the build host, for builds without `--target`.
+fn host_go_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    }
 }
 
 /// Translate the Rust target triple into Go's GOOS/GOARCH pair.
@@ -366,7 +401,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::go_target_environment;
+    use super::{go_build_command, go_linker_flags, go_target_environment};
+    use std::path::Path;
 
     #[test]
     fn rust_targets_map_to_go_os_and_architecture() {
@@ -382,5 +418,56 @@ mod tests {
             go_target_environment("i686-unknown-linux-gnu").unwrap(),
             ("linux", "386")
         );
+    }
+
+    #[test]
+    fn only_gui_executables_targeting_windows_are_linked_as_gui() {
+        assert_eq!(go_linker_flags(true, "windows"), Some("-H=windowsgui"));
+        // A console application, or a GUI application elsewhere, keeps the
+        // Go toolchain's defaults.
+        assert_eq!(go_linker_flags(false, "windows"), None);
+        assert_eq!(go_linker_flags(true, "linux"), None);
+        assert_eq!(go_linker_flags(true, "darwin"), None);
+    }
+
+    #[test]
+    fn the_go_build_command_passes_the_windowsgui_linker_flag() {
+        let args = |is_gui: bool, triple: Option<&str>| {
+            go_build_command(is_gui, Path::new("."), Path::new("out"), triple)
+                .unwrap()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let gui = args(true, Some("x86_64-pc-windows-msvc"));
+        assert!(
+            gui.iter().any(|arg| arg == "-ldflags=-H=windowsgui"),
+            "missing -H=windowsgui: {gui:?}"
+        );
+        // The flag comes before the package argument, like any build flag.
+        assert_eq!(gui.last().map(String::as_str), Some("."));
+
+        for (is_gui, triple) in [
+            (false, Some("x86_64-pc-windows-msvc")),
+            (true, Some("x86_64-unknown-linux-gnu")),
+            // A host build on a non-Windows host has nothing to link for.
+            (true, None),
+        ] {
+            if triple == Some("x86_64-unknown-linux-gnu")
+                || (triple.is_none() && std::env::consts::OS != "windows")
+            {
+                let args = args(is_gui, triple);
+                assert!(
+                    !args.iter().any(|arg| arg.starts_with("-ldflags")),
+                    "unexpected linker flags: {args:?}"
+                );
+            }
+        }
+        // On a Windows host the no-triple build targets Windows too.
+        if std::env::consts::OS == "windows" {
+            let args = args(true, None);
+            assert!(args.iter().any(|arg| arg == "-ldflags=-H=windowsgui"));
+        }
     }
 }

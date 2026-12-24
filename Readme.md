@@ -72,7 +72,10 @@ path = "cmd/helper/main.go"
 The existing output layout is preserved, including `target/debug`,
 `target/release`, target-triple directories, and universal macOS binaries.
 `--target` is translated to Go's `GOOS` and `GOARCH` environment variables.
-Cargo feature flags are not applicable to Go targets and are rejected. Go
+GUI executables that target Windows are linked with
+`-ldflags=-H=windowsgui`: Go otherwise produces a console subsystem binary,
+which flashes a console window next to the application's own window. Cargo
+feature flags are not applicable to Go targets and are rejected. Go
 profile flags select the bundle output directory but are not passed to `go
 build`. Install Go on `PATH`, or set the `GO` environment variable to select a
 different Go compiler executable.
