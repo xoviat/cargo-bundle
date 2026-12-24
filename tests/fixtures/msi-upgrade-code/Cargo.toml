@@ -3,7 +3,9 @@ name = "upgradecode"
 version = "0.1.0"
 edition = "2021"
 description = "Fixture package with a pinned Windows Installer UpgradeCode"
-# The license dialog must show the standard licenses this expression grants.
+# The license dialog must show the standard licenses this expression grants,
+# with their blanks completed from the `authors` below.
+authors = ["Fixture Author <fixture@example.com>"]
 license = "MIT OR Apache-2.0"
 
 # Detach from the repository's workspace so `cargo metadata` can run on this

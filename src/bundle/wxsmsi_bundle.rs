@@ -1,3 +1,4 @@
+use super::license_rtf;
 use super::settings::{ServiceSettings, Settings};
 use super::signing;
 use quick_xml::se::Serializer;
@@ -809,22 +810,6 @@ struct PackageReference {
     version: String,
 }
 
-fn rtf_safe_content(origin_content: &str) -> String {
-    let rtf_safe_content = origin_content
-        .replace('\\', "\\\\")
-        .replace('{', "\\{")
-        .replace('}', "\\}")
-        .replace('\n', "\\par\n");
-    let rtf_output = format!(
-        r#"{{\rtf1\ansi\deff0
-{{\fonttbl{{\f0 Arial;}}}}
-\fs20
-{rtf_safe_content}
-}}"#
-    );
-    rtf_output
-}
-
 // Converts a version string to go-msi's three-component ProductVersion.
 // Pre-release tags like "-beta1" or "+build" are stripped.
 fn sanitize_version_for_wix(version: &str) -> String {
@@ -938,30 +923,16 @@ fn generate_component_id_from_path(path_str: &str) -> String {
 }
 
 fn generate_license_rtf(rtf_path: &Path, settings: &Settings) -> crate::Result<()> {
-    let license_content = settings
-        .license_content()
-        .or_else(find_default_license)
-        .unwrap_or_else(|| "This software is licensed under the MIT License.".to_string());
-
-    let rtf_content = rtf_safe_content(&license_content);
-    std::fs::write(rtf_path, rtf_content)?;
+    let rtf = format!(
+        r#"{{\rtf1\ansi\deff0
+{{\fonttbl{{\f0 Arial;}}}}
+\fs20
+{}
+}}"#,
+        license_rtf::rtf_body(&license_rtf::dialog_text(settings))
+    );
+    std::fs::write(rtf_path, rtf)?;
     Ok(())
-}
-
-fn find_default_license() -> Option<String> {
-    [
-        "License_MIT.md",
-        "License_Apache.md",
-        "LICENSE",
-        "LICENSE_MIT",
-        "LICENSE_APACHE",
-        "LICENSE.txt",
-        "LICENSE-MIT",
-        "LICENSE-APACHE",
-        "COPYING",
-    ]
-    .iter()
-    .find_map(|&filename| std::fs::read_to_string(filename).ok())
 }
 
 fn get_icon_path(settings: &Settings) -> PathBuf {
@@ -1361,7 +1332,9 @@ mod tests {
     }
 
     /// The license dialog carries the standard licenses that the `license`
-    /// expression in `Cargo.toml` grants, rather than that expression.
+    /// expression in `Cargo.toml` grants, rather than that expression, with
+    /// their blanks completed from the manifest and their own line breaks
+    /// dropped so the dialog word-wraps the text itself.
     #[test]
     fn license_rtf_carries_the_standard_licenses_named_by_cargo_toml() {
         let settings = fixture_settings_in("msi-upgrade-code");
@@ -1374,6 +1347,17 @@ mod tests {
         assert!(
             !rtf.contains("MIT OR Apache-2.0"),
             "the raw expression must be expanded: {rtf}"
+        );
+        assert!(rtf.contains("Fixture Author"), "{rtf}");
+        assert!(!rtf.contains("<year>"), "an unfilled blank: {rtf}");
+        assert!(!rtf.contains("<owner>"), "an unfilled blank: {rtf}");
+        assert!(
+            !rtf.contains("\\line"),
+            "the source's line breaks must not hard-break the dialog: {rtf}"
+        );
+        assert!(
+            rtf.contains("\\par"),
+            "paragraphs must still be split: {rtf}"
         );
     }
 }

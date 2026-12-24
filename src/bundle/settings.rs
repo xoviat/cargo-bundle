@@ -1500,6 +1500,11 @@ impl Settings {
     /// texts of the standard licenses the SPDX `license` expression grants
     /// (see [`crate::bundle::licenses`]), else that expression verbatim
     /// when it names no standard license cargo-bundle ships.
+    ///
+    /// The shipped texts are templates whose `<year>`/`<owner>`/... blanks
+    /// are completed from this manifest (see `license_placeholders`);
+    /// the file named by `license-file` is the project's own document and is
+    /// handed over as it is.
     pub fn license_content(&self) -> Option<String> {
         self.package
             .license_file
@@ -1524,11 +1529,30 @@ impl Settings {
             })
             .or_else(|| {
                 let expression = self.package.license.as_deref()?;
-                Some(
-                    licenses::expand_expression(expression)
-                        .unwrap_or_else(|| expression.to_string()),
-                )
+                Some(match licenses::expand_expression(expression) {
+                    Some(text) => licenses::fill_placeholders(&text, &self.license_placeholders()),
+                    None => expression.to_string(),
+                })
             })
+    }
+
+    /// The `Cargo.toml` values that complete the blanks the shipped license
+    /// texts are written with: `<year>` is the current year (no manifest
+    /// field carries one), `<owner>` the `authors`, else the `copyright`
+    /// bundle setting, else the package name, `<program>` the package name
+    /// and `<description>` the package description.
+    fn license_placeholders(&self) -> licenses::Placeholders {
+        let year = jiff::fmt::strtime::format("%Y", jiff::Timestamp::now()).unwrap_or_default();
+        let owner = self
+            .authors_comma_separated()
+            .or_else(|| self.copyright_string().map(str::to_owned))
+            .unwrap_or_else(|| self.package_name().to_string());
+        licenses::Placeholders {
+            year,
+            owner,
+            program: self.package_name().to_string(),
+            description: self.short_description().to_string(),
+        }
     }
 
     pub fn debian_dependencies(&self) -> &[String] {

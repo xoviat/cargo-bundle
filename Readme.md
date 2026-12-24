@@ -294,6 +294,11 @@ The license dialog shows the full text of every standard license the `license`
 expression in `Cargo.toml` grants: `license = "MIT OR Apache-2.0"` shows both
 texts, so the licensee can pick either.  A `license-file` is shown instead when
 it is set, and an expression cargo-bundle has no text for is shown as written.
+The blanks those standard texts are written with (`<year>`, `<owner>`,
+`<program>` and `<description>`) are completed from `Cargo.toml` — the current
+year, `authors`, `description` and the package name — and the line breaks of
+the source documents are dropped, so the dialog's own word wrapping decides
+where the lines end.
 
 ```toml
 [package.metadata.bundle.msi]

@@ -6,6 +6,12 @@
 //! the manifest actually grants rather than that bare expression.  The
 //! texts below are the SPDX License List documents from `licenses/`, which
 //! is what the `license` field is required to reference.
+//!
+//! Those documents are distributed as templates: their copyright lines and
+//! sample notices leave blanks for the licensor.  The blanks are written
+//! here in one notation — `<year>`, `<owner>`, `<program>` and
+//! `<description>` — so [`fill_placeholders`] can complete them all with a
+//! fixed set of substitutions.
 
 /// The full text of the SPDX license `id`, when cargo-bundle ships it.
 ///
@@ -80,6 +86,42 @@ pub fn expand_expression(expression: &str) -> Option<String> {
     )
 }
 
+/// The blanks a shipped license text leaves for the licensor to complete,
+/// in the notation every template in `licenses/` uses.
+#[derive(Clone, Debug)]
+pub struct Placeholders {
+    /// `<year>`: the four-digit year the notice is dated with.
+    pub year: String,
+    /// `<owner>`: the copyright holders — the package's `authors`, else the
+    /// `copyright` bundle setting, else the package name.
+    pub owner: String,
+    /// `<program>`: the program the terms are granted for — the package
+    /// name.
+    pub program: String,
+    /// `<description>`: one line on what the program does — the package's
+    /// `description`.
+    pub description: String,
+}
+
+/// Replaces the `<...>` blanks of the shipped license texts with the
+/// [`Placeholders`] taken from `Cargo.toml`.
+///
+/// The SPDX documents are templates: their copyright lines read
+/// `Copyright (c) <year> <owner>` and their sample notices open with
+/// `<description>`.  An installer's license dialog must show a finished
+/// notice, so the blanks are completed from the manifest instead of being
+/// shipped to the user.
+///
+/// Only the text this module ships is passed in: a project's own
+/// `license-file` is never rewritten.  Anything that is not one of the four
+/// blanks — a URL, say — is left untouched.
+pub fn fill_placeholders(text: &str, values: &Placeholders) -> String {
+    text.replace("<year>", &values.year)
+        .replace("<owner>", &values.owner)
+        .replace("<program>", &values.program)
+        .replace("<description>", &values.description)
+}
+
 /// The uppercase form of a license identifier cargo-bundle can look up:
 /// deprecated `GPL-2.0`-style ids and the `+`/`-or-later` "or any later
 /// version" notations all name the license document shipped here.
@@ -105,7 +147,104 @@ fn normalize(id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_expression, standard_license_text};
+    use super::{Placeholders, expand_expression, fill_placeholders, standard_license_text};
+
+    /// Every text this module ships, so a new template's blanks cannot go
+    /// unnoticed.
+    const SHIPPED: &[&str] = &[
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "Zlib",
+        "Unlicense",
+        "BSL-1.0",
+        "MPL-2.0",
+        "EPL-2.0",
+        "CC0-1.0",
+        "GPL-2.0-only",
+        "GPL-3.0-only",
+        "LGPL-2.1-only",
+        "LGPL-3.0-only",
+        "AGPL-3.0-only",
+    ];
+
+    fn values() -> Placeholders {
+        Placeholders {
+            year: "2025".to_string(),
+            owner: "Ada Lovelace".to_string(),
+            program: "analytical-engine".to_string(),
+            description: "Computes primes".to_string(),
+        }
+    }
+
+    /// The text inside every `<...>` pair of `text`.
+    fn angle_tokens(text: &str) -> Vec<&str> {
+        text.split('<')
+            .skip(1)
+            .filter_map(|rest| Some(&rest[..rest.find('>')?]))
+            .collect()
+    }
+
+    /// The blanks are standardised so that completing them stays a fixed
+    /// set of substitutions: a template re-imported from SPDX in its own
+    /// notation (`[yyyy]`, `name of author`, ...) must fail here.
+    #[test]
+    fn every_blank_in_a_shipped_text_uses_the_standard_notation() {
+        for id in SHIPPED {
+            let text = standard_license_text(id).unwrap_or_else(|| panic!("{id} missing"));
+            for token in angle_tokens(text) {
+                let is_url = token.starts_with("http://") || token.starts_with("https://");
+                assert!(
+                    is_url || matches!(token, "year" | "owner" | "program" | "description"),
+                    "{id} holds the non-standard blank <{token}>"
+                );
+            }
+            for legacy in [
+                "yyyy",
+                "(C) year",
+                "name of author",
+                "name of copyright owner",
+            ] {
+                assert!(!text.contains(legacy), "{id} still uses {legacy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_blanks_of_every_shipped_license_are_filled() {
+        let values = values();
+        for id in SHIPPED {
+            let text = standard_license_text(id).unwrap_or_else(|| panic!("{id} missing"));
+            let filled = fill_placeholders(text, &values);
+            for blank in ["<year>", "<owner>", "<program>", "<description>"] {
+                assert!(!filled.contains(blank), "{id} still holds {blank:?}");
+            }
+            for (blank, value) in [
+                ("<year>", "2025"),
+                ("<owner>", "Ada Lovelace"),
+                ("<program>", "analytical-engine"),
+                ("<description>", "Computes primes"),
+            ] {
+                if text.contains(blank) {
+                    assert!(filled.contains(value), "{id}: {blank} was not filled");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anything_but_a_blank_is_left_alone() {
+        let filled = fill_placeholders(
+            "Copyright (c) <year> <owner>\nsee <https://example.com/license> for <unknown> terms",
+            &values(),
+        );
+        assert_eq!(
+            filled,
+            "Copyright (c) 2025 Ada Lovelace\nsee <https://example.com/license> for <unknown> terms"
+        );
+    }
 
     #[test]
     fn shipped_standard_licenses_resolve() {

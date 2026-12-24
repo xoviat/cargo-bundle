@@ -5,6 +5,7 @@
 //! built with go-msi and WiX 3.11. go-msi and WiX are development-time
 //! references only; neither is needed to build or run cargo-bundle.
 
+use super::license_rtf::{dialog_text, rtf_body};
 use super::settings::Settings;
 use std::collections::BTreeMap;
 use std::fs;
@@ -590,34 +591,11 @@ fn create_launch_condition_table(package: &mut Package, data: &UiData) -> crate:
 }
 
 fn license_rtf(settings: &Settings) -> String {
-    let content = settings
-        .license_content()
-        .or_else(find_default_license)
-        .unwrap_or_else(|| "This software is licensed under the MIT License.".to_string());
-    let content: String = content
+    let content: String = dialog_text(settings)
         .chars()
         .map(|character| if character.is_ascii() { character } else { '?' })
         .collect();
-    format!(
-        "{{\\rtf1\\ansi\r\n{}\r\n}}",
-        content.replace('\n', "\n\\line ")
-    )
-}
-
-fn find_default_license() -> Option<String> {
-    [
-        "License_MIT.md",
-        "License_Apache.md",
-        "LICENSE",
-        "LICENSE_MIT",
-        "LICENSE_APACHE",
-        "LICENSE.txt",
-        "LICENSE-MIT",
-        "LICENSE-APACHE",
-        "COPYING",
-    ]
-    .iter()
-    .find_map(|filename| std::fs::read_to_string(filename).ok())
+    format!("{{\\rtf1\\ansi\r\n{}\r\n}}", rtf_body(&content))
 }
 
 #[cfg(test)]
@@ -629,11 +607,7 @@ mod tests {
 
     #[test]
     fn license_text_uses_go_msi_rtf_framing() {
-        let cli = Cli::try_parse_from(["cargo-bundle", "--format", "msi"]).unwrap();
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/msi-upgrade-code");
-        let settings = Settings::new(fixture, &cli).unwrap();
-        let rtf = license_rtf(&settings);
+        let rtf = license_rtf(&settings());
         assert!(rtf.starts_with("{\\rtf1\\ansi\r\n"));
         assert!(rtf.ends_with("\r\n}"));
         // The dialog shows the standard licenses the manifest's SPDX
@@ -644,5 +618,33 @@ mod tests {
             !rtf.contains("MIT OR Apache-2.0"),
             "the raw expression must be expanded: {rtf}"
         );
+    }
+
+    /// The templates the dialog renders are completed from `Cargo.toml`,
+    /// and their own line breaks are dropped so that the dialog's word
+    /// wrapping — and not the width the source was written at — decides
+    /// where the lines end.
+    #[test]
+    fn license_text_is_filled_in_and_left_for_the_dialog_to_wrap() {
+        let rtf = license_rtf(&settings());
+        assert!(rtf.contains("Fixture Author"), "{rtf}");
+        assert!(!rtf.contains("<year>"), "an unfilled blank: {rtf}");
+        assert!(!rtf.contains("<owner>"), "an unfilled blank: {rtf}");
+        assert!(!rtf.contains("<description>"), "an unfilled blank: {rtf}");
+        assert!(
+            !rtf.contains("\\line"),
+            "the source's line breaks must not hard-break the dialog: {rtf}"
+        );
+        assert!(
+            rtf.contains("\\par"),
+            "paragraphs must still be split: {rtf}"
+        );
+    }
+
+    fn settings() -> Settings {
+        let cli = Cli::try_parse_from(["cargo-bundle", "--format", "msi"]).unwrap();
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/msi-upgrade-code");
+        Settings::new(fixture, &cli).unwrap()
     }
 }
