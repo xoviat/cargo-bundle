@@ -1266,4 +1266,21 @@ mod tests {
             "the configured UpgradeCode must be written to the document:\n{xml}"
         );
     }
+
+    /// The license dialog carries the standard licenses that the `license`
+    /// expression in `Cargo.toml` grants, rather than that expression.
+    #[test]
+    fn license_rtf_carries_the_standard_licenses_named_by_cargo_toml() {
+        let settings = fixture_settings_in("msi-upgrade-code");
+        let rtf_path = settings.project_out_directory().join("License.rtf");
+        generate_license_rtf(&rtf_path, &settings).unwrap();
+        let rtf = std::fs::read_to_string(&rtf_path).unwrap();
+        assert!(rtf.starts_with("{\\rtf1\\ansi"), "{rtf}");
+        assert!(rtf.contains("MIT License"), "{rtf}");
+        assert!(rtf.contains("Apache License"), "{rtf}");
+        assert!(
+            !rtf.contains("MIT OR Apache-2.0"),
+            "the raw expression must be expanded: {rtf}"
+        );
+    }
 }

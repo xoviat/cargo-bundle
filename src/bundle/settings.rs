@@ -1,5 +1,6 @@
 use super::category::AppCategory;
 use super::common::print_warning;
+use super::licenses;
 use super::localization::{LinuxDesktopLocale, LinuxDesktopLocalizations, OsxLocalizations};
 use cargo_metadata::{Metadata, MetadataCommand, Package, TargetKind};
 use serde_json::Value;
@@ -1474,6 +1475,11 @@ impl Settings {
         self.bundle_settings.long_description.as_deref()
     }
 
+    /// The license terms for the installer's license dialog, in the order
+    /// they are honoured: the file named by `license-file`, else the full
+    /// texts of the standard licenses the SPDX `license` expression grants
+    /// (see [`crate::bundle::licenses`]), else that expression verbatim
+    /// when it names no standard license cargo-bundle ships.
     pub fn license_content(&self) -> Option<String> {
         self.package
             .license_file
@@ -1496,7 +1502,13 @@ impl Settings {
                     }
                 }
             })
-            .or_else(|| self.package.license.as_ref().map(|s| s.to_string()))
+            .or_else(|| {
+                let expression = self.package.license.as_deref()?;
+                Some(
+                    licenses::expand_expression(expression)
+                        .unwrap_or_else(|| expression.to_string()),
+                )
+            })
     }
 
     pub fn debian_dependencies(&self) -> &[String] {

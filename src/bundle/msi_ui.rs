@@ -636,5 +636,13 @@ mod tests {
         let rtf = license_rtf(&settings);
         assert!(rtf.starts_with("{\\rtf1\\ansi\r\n"));
         assert!(rtf.ends_with("\r\n}"));
+        // The dialog shows the standard licenses the manifest's SPDX
+        // expression grants, not that expression itself.
+        assert!(rtf.contains("MIT License"), "{rtf}");
+        assert!(rtf.contains("Apache License"), "{rtf}");
+        assert!(
+            !rtf.contains("MIT OR Apache-2.0"),
+            "the raw expression must be expanded: {rtf}"
+        );
     }
 }

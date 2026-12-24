@@ -6,6 +6,7 @@ mod dmg_bundle;
 mod dmg_finder;
 mod ios_bundle;
 mod ipa_bundle;
+mod licenses;
 mod linux;
 mod localization;
 mod msi_bundle;
