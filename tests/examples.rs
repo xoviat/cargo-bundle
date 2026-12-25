@@ -5,20 +5,19 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn example_dir(name: &str) -> PathBuf {
     common::project_root().join("examples").join(name)
 }
 
-/// Seeds dummy executables where `cargo-bundle` resolves them for `example`,
-/// since the showcase crates are bundled with `CARGO_BUNDLE_SKIP_BUILD`.
-/// Both spellings are written: the format-suffixed name a deb (or other
-/// non-Windows format) looks for, and the `.exe` a Windows format wants.
-fn seed_binaries(example: &str, targets: &[&str]) {
-    let bin_dir = example_dir(example).join("target/debug");
-    fs::create_dir_all(&bin_dir).unwrap();
+/// Seeds dummy executables in `bin_dir`, since the showcase crates are
+/// bundled with `CARGO_BUNDLE_SKIP_BUILD`.  Both spellings are written: the
+/// format-suffixed name a deb (or other non-Windows format) looks for, and
+/// the `.exe` a Windows format wants.
+fn seed_binaries_in(bin_dir: &Path, targets: &[&str]) {
+    fs::create_dir_all(bin_dir).unwrap();
     for target in targets {
         fs::write(bin_dir.join(target), b"dummy binary content").unwrap();
         fs::write(
@@ -27,6 +26,20 @@ fn seed_binaries(example: &str, targets: &[&str]) {
         )
         .unwrap();
     }
+}
+
+fn seed_binaries(example: &str, targets: &[&str]) {
+    seed_binaries_in(&example_dir(example).join("target/debug"), targets);
+}
+
+/// Seeds where a build with `--target <triple>` lands:
+/// `target/<triple>/<profile>`.
+fn seed_target_binaries(example: &str, triple: &str, targets: &[&str]) {
+    let bin_dir = example_dir(example)
+        .join("target")
+        .join(triple)
+        .join("debug");
+    seed_binaries_in(&bin_dir, targets);
 }
 
 /// Seeds `kind = "example"` targets in the examples output directory
@@ -360,7 +373,9 @@ fn android_apk_carries_the_manifest_assets_and_native_library() {
 /// An IPA wraps the single GUI executable in `Payload/<name>.app`.
 #[test]
 fn ios_ipa_wraps_the_gui_application() {
-    seed_binaries("ios", &["ios-demo"]);
+    // The `--target` flag moves the output directory under
+    // `target/<triple>/`, so the binary must be seeded there.
+    seed_target_binaries("ios", "aarch64-apple-ios", &["ios-demo"]);
     let output = run_bundle(
         "ios",
         &["bundle", "--format", "ipa", "--target", "aarch64-apple-ios"],
