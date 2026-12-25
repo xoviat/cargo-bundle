@@ -343,9 +343,12 @@ fn android_apk_carries_the_manifest_assets_and_native_library() {
     let bundle_paths = common::parse_bundle_paths(&stdout);
     assert_eq!(bundle_paths.len(), 1, "expected exactly one bundle path");
     let mut archive = apk::Apk::open(&bundle_paths[0]).unwrap();
+    // Compare against the file on disk rather than literal bytes: a Windows
+    // checkout may hold CRLF line endings for this text file.
     assert_eq!(
         archive.read("assets/greeting.txt").unwrap(),
-        b"hello Android\n"
+        fs::read(example.join("greeting.txt")).unwrap(),
+        "the asset must be a verbatim copy of the resource"
     );
     assert_eq!(
         archive.read("lib/arm64-v8a/libandroid_native.so").unwrap(),
