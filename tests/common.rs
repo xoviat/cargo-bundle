@@ -29,6 +29,40 @@ pub fn parse_bundle_paths(stdout: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A file lock serializing the tests of one binary that share the on-disk
+/// state named by `tag`.
+///
+/// Tests inside a binary run in parallel.  Where two of them use the same
+/// directory, one test's seeding writes can overlap the other's
+/// `cargo-bundle` child reading those files - the overlap that coincided
+/// with a Windows sharing violation in `multiple_bins`.  Probing showed
+/// Rust's own handles permit that concurrent access, so the conflicting
+/// handle came from outside the test tree (an OS scanner invited by our
+/// read/write overlap); the overlap itself is the only controllable part.
+/// The same serialization also stops `go-app`'s probe-file assertion from
+/// racing the other test's `cargo metadata`.  Nothing else here needs a
+/// lock: `cargo build` and `cargo metadata` serialize on cargo's own locks,
+/// and every bundle output directory in these tests is disjoint.
+///
+/// A *file* lock rather than an in-process mutex, so it still serializes if
+/// cargo ever runs test binaries as separate processes at once.  It is
+/// held for the whole test - children included - until the returned handle
+/// is dropped, and the OS releases it if a process dies.
+pub fn lock_shared_dir(tag: &str) -> fs::File {
+    let directory = project_root().join("target/test-locks");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("{tag}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap_or_else(|error| panic!("failed to open {path:?}: {error}"));
+    file.lock()
+        .unwrap_or_else(|error| panic!("failed to lock {path:?}: {error}"));
+    file
+}
+
 /// Places a valid-enough binary where `cargo bundle` expects the build
 /// artifact of the standalone example crate, so the bundle can be produced
 /// with `CARGO_BUNDLE_SKIP_BUILD=1`.

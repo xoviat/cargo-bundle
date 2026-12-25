@@ -34,6 +34,7 @@ fn run_bundle(args: &[&str]) -> std::process::Output {
 /// is required (or created).
 #[test]
 fn deb_packages_a_service_without_any_launcher() {
+    let _lock = common::lock_shared_dir("headless-service");
     let output = run_bundle(&["bundle", "--format", "deb"]);
     assert!(
         output.status.success(),
@@ -99,6 +100,7 @@ fn deb_packages_a_service_without_any_launcher() {
 /// selection has no GUI executable: the entry point has to be named.
 #[test]
 fn headless_selections_never_silently_pick_a_launch_target() {
+    let _lock = common::lock_shared_dir("headless-service");
     for format in ["osx", "appimage"] {
         let output = run_bundle(&["bundle", "--format", format]);
         assert!(

@@ -11,6 +11,7 @@ fn example_dir() -> std::path::PathBuf {
 #[cfg(target_os = "macos")]
 fn osx() {
     use std::fs;
+    let _lock = common::lock_shared_dir("hello");
     common::setup_example_binary("hello");
 
     let example = example_dir();
@@ -42,6 +43,7 @@ fn osx() {
 
 #[test]
 fn deb() {
+    let _lock = common::lock_shared_dir("hello");
     common::setup_example_binary("hello");
 
     let example = example_dir();
@@ -83,6 +85,7 @@ fn deb() {
 
 #[test]
 fn deb_uses_prebuilt_binary_without_running_cargo_build() {
+    let _lock = common::lock_shared_dir("hello");
     common::setup_example_binary("hello");
 
     let example = example_dir();

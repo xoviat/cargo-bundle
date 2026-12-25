@@ -10,6 +10,7 @@ fn fixture_dir() -> PathBuf {
 
 #[test]
 fn go_binaries_are_built_run_and_bundled() {
+    let _lock = common::lock_shared_dir("go-app");
     if Command::new("go").arg("version").output().is_err() {
         eprintln!("skipping Go integration test: the Go compiler is not installed");
         return;
@@ -78,6 +79,7 @@ fn pe_subsystem(path: &Path) -> u16 {
 /// console window next to the application's own window.
 #[test]
 fn go_gui_executables_targeting_windows_use_the_gui_subsystem() {
+    let _lock = common::lock_shared_dir("go-app");
     if Command::new("go").arg("version").output().is_err() {
         eprintln!("skipping Go integration test: the Go compiler is not installed");
         return;

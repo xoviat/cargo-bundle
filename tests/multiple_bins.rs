@@ -65,6 +65,7 @@ fn build_deb() -> PathBuf {
 
 #[test]
 fn deb_ships_every_executable_and_one_launcher_per_gui_executable() {
+    let _lock = common::lock_shared_dir("multi-bin");
     let package_dir = build_deb();
 
     // Every declared executable is shipped next to the others.
@@ -188,6 +189,7 @@ fn deb_ships_every_executable_and_one_launcher_per_gui_executable() {
 /// several GUI applications, while `msi`/`wxsmsi`/`deb` can.
 #[test]
 fn formats_that_cannot_carry_every_launcher_fail_with_a_fix() {
+    let _lock = common::lock_shared_dir("multi-bin");
     for (format, expected) in [
         ("exe", "exactly one executable"),
         ("osx", "single application container"),

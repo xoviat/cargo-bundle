@@ -103,6 +103,7 @@ fn build_deb(example: &str) -> PathBuf {
 /// `version` override and a service with every Linux-only key.
 #[test]
 fn suite_deb_ships_peer_executables_launchers_resources_and_service() {
+    let _lock = common::lock_shared_dir("suite");
     seed_binaries("suite", &["acme", "acme-admin", "acme-cli", "acmed"]);
     let package_dir = build_deb("suite");
 
@@ -177,6 +178,7 @@ fn suite_deb_ships_peer_executables_launchers_resources_and_service() {
 /// GUI application's Start Menu launcher.
 #[test]
 fn suite_msi_carries_the_windows_service_and_both_launchers() {
+    let _lock = common::lock_shared_dir("suite");
     seed_binaries("suite", &["acme", "acme-admin", "acme-cli", "acmed"]);
     let output = run_bundle("suite", &["bundle", "--format", "msi"]);
     let stdout = assert_succeeded("suite", &output);
@@ -198,6 +200,7 @@ fn suite_msi_carries_the_windows_service_and_both_launchers() {
 /// single launcher.
 #[test]
 fn headless_deb_ships_no_launchers() {
+    let _lock = common::lock_shared_dir("headless");
     seed_binaries("headless", &["acme-cli", "acme-convert"]);
     let package_dir = build_deb("headless");
 
@@ -220,6 +223,7 @@ fn headless_deb_ships_no_launchers() {
 #[cfg(target_os = "macos")]
 #[test]
 fn headless_osx_uses_the_configured_entrypoint() {
+    let _lock = common::lock_shared_dir("headless");
     seed_binaries("headless", &["acme-cli", "acme-convert"]);
     let output = run_bundle("headless", &["bundle", "--format", "osx"]);
     assert_succeeded("headless", &output);
