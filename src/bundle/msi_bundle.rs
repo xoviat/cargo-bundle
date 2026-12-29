@@ -1379,8 +1379,8 @@ fn create_file_table(package: &mut Package, cabinets: &[CabinetInfo]) -> crate::
 
 // Creates and populates the `ServiceInstall` database table, with one entry
 // for each configured Windows service.
-fn create_service_install_table(
-    package: &mut Package,
+fn create_service_install_table<F: std::io::Read + std::io::Write + std::io::Seek>(
+    package: &mut msi::Package<F>,
     bindings: &[ServiceBinding],
 ) -> crate::Result<()> {
     package.create_table(
@@ -1721,11 +1721,15 @@ fn create_remove_file_table(
     Ok(())
 }
 
-// A nullable string column value.
+// A nullable string column value.  An empty string is written as null:
+// the string pool must never hold a zero-length entry, because Windows
+// Installer's pool reader then misreads every entry after it and column
+// references resolve to the wrong strings (a service's empty `Arguments`
+// came back as the literal word `Number` from the `_Validation` table).
 fn optional_string(value: Option<&str>) -> msi::Value {
     match value {
-        Some(value) => msi::Value::Str(value.to_string()),
-        None => msi::Value::Null,
+        Some(value) if !value.is_empty() => msi::Value::Str(value.to_string()),
+        _ => msi::Value::Null,
     }
 }
 
@@ -2026,6 +2030,85 @@ mod tests {
             assert!(
                 actions.iter().any(|entry| entry == action),
                 "{action} missing from the InstallExecuteSequence table"
+            );
+        }
+    }
+
+    /// An empty `arguments` (or any other empty service string) must be
+    /// written as null, not as an empty string: the MSI string pool must
+    /// not contain a zero-length entry, because Windows Installer's pool
+    /// reader then misaligns every entry after it and column references
+    /// resolve to the wrong strings — an empty service `arguments` showed
+    /// up in the service's startup command as the literal word `Number`
+    /// from the `_Validation` table.
+    #[test]
+    fn empty_service_strings_are_written_as_null_not_empty_strings() {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut package =
+            msi::Package::<std::io::Cursor<Vec<u8>>>::create(msi::PackageType::Installer, cursor)
+                .unwrap();
+        package.set_database_codepage(msi::CodePage::Windows1252);
+        let service = ServiceSettings {
+            arguments: Some(String::new()),
+            description: Some(String::new()),
+            load_order_group: Some(String::new()),
+            account: Some(String::new()),
+            ..Default::default()
+        };
+        let bindings = vec![ServiceBinding {
+            key: "worker".to_string(),
+            id: "Svc0_worker".to_string(),
+            service,
+            component: "Component".to_string(),
+        }];
+        create_service_install_table(&mut package, &bindings).unwrap();
+        package.flush().unwrap();
+
+        // The string cells hold null, not empty strings.
+        let cursor = package.into_inner().unwrap();
+        let mut package = msi::Package::open(cursor).unwrap();
+        let rows: Vec<_> = package
+            .select_rows(msi::Select::table("ServiceInstall"))
+            .unwrap()
+            .collect();
+        assert_eq!(rows.len(), 1);
+        for index in [6, 8, 10, 12] {
+            assert!(
+                matches!(rows[0][index], msi::Value::Null),
+                "column {index} must be null, got {:?}",
+                rows[0][index]
+            );
+        }
+
+        // The serialized string pool holds no zero-length entry.
+        let cursor = package.into_inner().unwrap();
+        let mut compound = cfb::CompoundFile::open(cursor).unwrap();
+        let mut pool = Vec::new();
+        compound
+            .open_stream(encode_msi_stream_name("_StringPool"))
+            .unwrap()
+            .read_to_end(&mut pool)
+            .unwrap();
+        let mut offset = 4usize; // codepage and long-reference flags
+        while offset + 4 <= pool.len() {
+            let short_length = u16::from_le_bytes([pool[offset], pool[offset + 1]]);
+            let refcount = u16::from_le_bytes([pool[offset + 2], pool[offset + 3]]);
+            offset += 4;
+            let length = if short_length == 0 && refcount > 0 {
+                let long = u32::from_le_bytes([
+                    pool[offset],
+                    pool[offset + 1],
+                    pool[offset + 2],
+                    pool[offset + 3],
+                ]);
+                offset += 4;
+                long as usize
+            } else {
+                short_length as usize
+            };
+            assert!(
+                length > 0 || refcount == 0,
+                "a zero-length pooled string corrupts Windows Installer's reader"
             );
         }
     }
