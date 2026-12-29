@@ -13,10 +13,11 @@ path = "gui/main.go"
 
 [package.metadata.bundle]
 identifier = "com.example.test-bundle"
+name = "Package Bundle Name"
 
-# The installer's product name and dialog come from the Cargo package and
-# the bundle table; the executable's own launcher name is only used where a
-# launcher is generated.
+# The installer's product name and folder come from the bundle name, falling
+# back to the Cargo package name; the executable's own launcher name is only
+# used where a launcher is generated.
 [package.metadata.bundle.executables.gui]
 gui = true
 name = "Bundle GUI Name"

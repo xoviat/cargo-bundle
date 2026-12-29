@@ -98,7 +98,7 @@ struct ServiceBinding {
 }
 
 pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
-    let msi_name = format!("{}.msi", settings.package_name());
+    let msi_name = format!("{}.msi", settings.bundle_name());
     common::print_bundling(&msi_name)?;
     let base_dir = settings.project_out_directory().join("bundle").join("msi");
     let msi_path = base_dir.join(&msi_name);
@@ -370,7 +370,7 @@ fn set_summary_info(package: &mut Package, package_guid: Uuid, settings: &Settin
     // The code page must be set before any string properties (MSDN).
     summary_info.set_codepage(msi::CodePage::Windows1252);
     summary_info.set_creation_time_to_now();
-    summary_info.set_subject(settings.package_name().to_string());
+    summary_info.set_subject(settings.bundle_name().to_string());
     summary_info.set_uuid(package_guid);
     summary_info.set_comments("Windows Installer Package".to_string());
     if let Some(authors) = settings.authors_comma_separated() {
@@ -400,7 +400,7 @@ fn create_property_table(
     let authors = settings
         .authors_comma_separated()
         .filter(|authors| !authors.is_empty())
-        .unwrap_or_else(|| settings.package_name().to_string());
+        .unwrap_or_else(|| settings.bundle_name().to_string());
     package.create_table(
         "Property",
         vec![
@@ -423,7 +423,7 @@ fn create_property_table(
         ])
         .row(vec![
             msi::Value::from("ProductName"),
-            msi::Value::from(settings.package_name()),
+            msi::Value::from(settings.bundle_name()),
         ])
         .row(vec![
             msi::Value::from("ProductVersion"),
@@ -742,7 +742,7 @@ fn collect_directory_info(
         DirectoryInfo {
             key: "INSTALLDIR".to_string(),
             parent_key: program_files_directory(settings).to_string(),
-            name: settings.package_name().to_string(),
+            name: settings.bundle_name().to_string(),
             files: Vec::new(),
         },
     );
@@ -1113,7 +1113,7 @@ fn create_directory_table(
 // invalid in file names.
 fn start_menu_folder_name(settings: &Settings) -> String {
     settings
-        .package_name()
+        .bundle_name()
         .chars()
         .map(|c| match c {
             '|' | ':' | '*' | '?' | '"' | '<' | '>' | '/' | '\\' => '_',
@@ -1126,7 +1126,7 @@ fn start_menu_folder_name(settings: &Settings) -> String {
 // are identifiers, so they are sanitized like file keys.  The name is
 // package-derived: it never depends on a selected executable.
 fn app_icon_name(settings: &Settings) -> String {
-    sanitize_file_key(&format!("{}.ico", settings.package_name()))
+    sanitize_file_key(&format!("{}.ico", settings.bundle_name()))
 }
 
 // Creates and populates the `Feature` database table for the package.  The
@@ -1633,8 +1633,8 @@ fn create_registry_table(
     let manufacturer = settings
         .authors_comma_separated()
         .filter(|authors| !authors.is_empty())
-        .unwrap_or_else(|| settings.package_name().to_string());
-    let key = format!("Software\\{manufacturer}\\{}", settings.package_name());
+        .unwrap_or_else(|| settings.bundle_name().to_string());
+    let key = format!("Software\\{manufacturer}\\{}", settings.bundle_name());
     let mut rows = Vec::new();
     for (index, executable) in gui_executables.iter().enumerate() {
         let component = bindings
@@ -2767,8 +2767,12 @@ mod tests {
         );
     }
 
+    /// The bundle name identifies the product: it names the installer file,
+    /// the `ProductName` property, the install folder and the Start Menu
+    /// folder.  The executable's own launcher name is only used where a
+    /// launcher is generated.
     #[test]
-    fn msi_filename_and_product_name_come_from_package_not_binary_display_name() {
+    fn msi_uses_the_bundle_name_for_its_product_identity() {
         let _guard = lock_bundle();
         let settings = fixture_settings_in("msi-package-name", "msi");
         // The fixture ships one GUI executable whose launcher name is only
@@ -2779,14 +2783,51 @@ mod tests {
             settings.executables()[0].display_name(),
             Some("Bundle GUI Name")
         );
-        assert_eq!(settings.bundle_name(), "pkg-name");
+        assert_eq!(settings.bundle_name(), "Package Bundle Name");
         let paths = bundle_project(&settings).unwrap();
-        assert_eq!(paths[0].file_name().unwrap(), "pkg-name.msi");
+        assert_eq!(
+            paths[0].file_name().unwrap(),
+            "Package Bundle Name.msi",
+            "the bundle name must name the installer file"
+        );
+        assert!(
+            !paths[0].to_string_lossy().contains("Bundle GUI Name"),
+            "a launcher's display name must not leak into the product identity"
+        );
         let mut package = msi::open(&paths[0]).unwrap();
         assert_eq!(
             property(&mut package, "ProductName").as_deref(),
-            Some("pkg-name")
+            Some("Package Bundle Name")
         );
-        assert!(!paths[0].to_string_lossy().contains("Bundle GUI Name"));
+        let install_folder = column(&mut package, "Directory", 2)
+            .iter()
+            .any(|name| name.rsplit('|').next() == Some("Package Bundle Name"));
+        assert!(
+            install_folder,
+            "the bundle name must name the install folder"
+        );
+        let start_menu_folder = column(&mut package, "Directory", 2)
+            .iter()
+            .any(|name| name.rsplit('|').next() == Some("Package Bundle Name"));
+        assert!(
+            start_menu_folder,
+            "the bundle name must name the Start Menu folder"
+        );
+    }
+
+    /// Without a bundle `name`, the product identity falls back to the
+    /// Cargo package name.
+    #[test]
+    fn msi_product_identity_falls_back_to_the_package_name() {
+        let _guard = lock_bundle();
+        let settings = fixture_settings_in("msi-per-user", "msi");
+        assert_eq!(settings.bundle_name(), "peruser");
+        let paths = bundle_project(&settings).unwrap();
+        assert_eq!(paths[0].file_name().unwrap(), "peruser.msi");
+        let mut package = msi::open(&paths[0]).unwrap();
+        assert_eq!(
+            property(&mut package, "ProductName").as_deref(),
+            Some("peruser")
+        );
     }
 }

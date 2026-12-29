@@ -49,7 +49,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
         ));
     }
 
-    let output_name = settings.package_name();
+    let output_name = settings.bundle_name();
     let msi_path = base_dir
         .join("bin")
         .join(configuration)
@@ -59,7 +59,7 @@ pub fn bundle_project(settings: &Settings) -> crate::Result<Vec<PathBuf>> {
 }
 
 fn generate_wixproj_file(settings: &Settings) -> String {
-    let output_name = settings.package_name().to_string();
+    let output_name = settings.bundle_name().to_string();
 
     let wix_project = WixProject {
         sdk: "WixToolset.Sdk/6.0.2".to_string(),
@@ -82,7 +82,7 @@ fn generate_wixproj_file(settings: &Settings) -> String {
 }
 
 fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> {
-    let product_name = settings.package_name();
+    let product_name = settings.bundle_name();
     let version = sanitize_version_for_wix(&settings.version_string().to_string());
     let manufacturer = settings
         .authors_comma_separated()
@@ -1223,7 +1223,7 @@ mod tests {
             !xml.contains("multibin_helper_exe_StartMenuShortcut"),
             "a non-GUI executable must not get a shortcut:\n{xml}"
         );
-        assert!(xml.contains(r#"Name="multibin""#), "{xml}");
+        assert!(xml.contains(r#"Name="MultiBin""#), "{xml}");
         assert!(xml.contains(r#"Version="0.1.0""#), "{xml}");
 
         // The service is declared on the component of its executable.

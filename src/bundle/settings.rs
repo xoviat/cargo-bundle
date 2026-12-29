@@ -1594,8 +1594,9 @@ impl Settings {
         self.no_default_features
     }
 
-    /// The Cargo package name. Windows Installer artifacts use this stable
-    /// package identity rather than a per-executable display name.
+    /// The Cargo package name.  Windows Installer artifacts identify the
+    /// product by [`Settings::bundle_name`], which falls back to this;
+    /// neither depends on a per-executable display name.
     pub fn package_name(&self) -> &str {
         self.package.name.as_str()
     }

@@ -14,8 +14,10 @@ path = "src/main.rs"
 
 [package.metadata.bundle]
 identifier = "com.example.peruser"
-name = "PerUser"
 short_description = "A fixture installed without elevation"
+
+# No bundle `name`: the product identity falls back to the Cargo package
+# name.
 
 [package.metadata.bundle.executables.peruser]
 
