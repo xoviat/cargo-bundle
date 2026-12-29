@@ -10,34 +10,21 @@
 
 use super::settings::Settings;
 
-/// Shown when neither the manifest's `license`/`license-file` nor a license
-/// file in the working directory supplies terms.
-const FALLBACK_TEXT: &str = "This software is licensed under the MIT License.";
-
-/// The terms for the license dialog: what the manifest declares, else the
-/// project's own license file, else [`FALLBACK_TEXT`].
-pub fn dialog_text(settings: &Settings) -> String {
-    settings
-        .license_content()
-        .or_else(find_default_license)
-        .unwrap_or_else(|| FALLBACK_TEXT.to_string())
-}
-
-/// The project's own license file, looked up in the working directory.
-fn find_default_license() -> Option<String> {
-    [
-        "License_MIT.md",
-        "License_Apache.md",
-        "LICENSE",
-        "LICENSE_MIT",
-        "LICENSE_APACHE",
-        "LICENSE.txt",
-        "LICENSE-MIT",
-        "LICENSE-APACHE",
-        "COPYING",
-    ]
-    .iter()
-    .find_map(|filename| std::fs::read_to_string(filename).ok())
+/// The terms for the license dialog: the license text the manifest
+/// declares.
+///
+/// Fails when the manifest sets neither `license` nor `license-file`: the
+/// dialog must show the terms the package actually grants, and inventing a
+/// notice (the old fallback claimed the software "is licensed under the MIT
+/// License") misstates them instead.
+pub fn dialog_text(settings: &Settings) -> crate::Result<String> {
+    settings.license_content().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Package '{}' declares no license; set `license` or `license-file` in Cargo.toml \
+             to generate an installer with a license page",
+            settings.package_name(),
+        )
+    })
 }
 
 /// The license text as paragraphs: a blank line separates them, while the

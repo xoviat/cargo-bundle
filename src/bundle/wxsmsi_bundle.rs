@@ -927,7 +927,7 @@ fn generate_license_rtf(rtf_path: &Path, settings: &Settings) -> crate::Result<(
 \fs20
 {}
 }}"#,
-        license_rtf::rtf_body(&license_rtf::dialog_text(settings))
+        license_rtf::rtf_body(&license_rtf::dialog_text(settings)?)
     );
     std::fs::write(rtf_path, rtf)?;
     Ok(())

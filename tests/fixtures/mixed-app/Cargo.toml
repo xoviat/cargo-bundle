@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Fixture with Rust and Go executables in one bundle"
 authors = ["cargo-bundle tests"]
+license = "MIT"
 
 [workspace]
 

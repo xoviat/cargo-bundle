@@ -3,6 +3,7 @@ name = "deskshortcut"
 version = "0.1.0"
 edition = "2021"
 description = "Fixture package with per-executable Desktop shortcuts"
+license = "MIT"
 
 # Detach from the repository's workspace so `cargo metadata` can run on this
 # manifest on its own.

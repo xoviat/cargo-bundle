@@ -3,6 +3,7 @@ name = "peruser"
 version = "0.1.0"
 edition = "2021"
 description = "Fixture package that installs per user (no UAC prompt)"
+license = "MIT"
 
 # Detach from the repository's workspace so `cargo metadata` can run on this
 # manifest on its own.

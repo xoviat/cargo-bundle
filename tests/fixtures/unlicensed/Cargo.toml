@@ -1,0 +1,17 @@
+[package]
+name = "unlicensed"
+version = "0.1.0"
+edition = "2021"
+description = "Fixture package that declares no license"
+
+# Detach from the repository's workspace so `cargo metadata` can run on this
+# manifest on its own.
+[workspace]
+
+[[bin]]
+name = "unlicensed"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+identifier = "com.example.unlicensed"
+short_description = "A fixture without a license"

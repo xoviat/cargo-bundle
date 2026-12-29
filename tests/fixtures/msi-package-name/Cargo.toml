@@ -3,6 +3,7 @@ name = "pkg-name"
 version = "0.1.0"
 edition = "2021"
 authors = ["Mars Galactic"]
+license = "MIT"
 description = "Package Description"
 
 [workspace]

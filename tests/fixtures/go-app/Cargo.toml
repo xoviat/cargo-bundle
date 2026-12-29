@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Fixture Go applications bundled through Cargo metadata"
 authors = ["cargo-bundle tests"]
+license = "MIT"
 
 # Detach from the repository's Rust workspace so cargo metadata can inspect
 # this metadata-only manifest independently.

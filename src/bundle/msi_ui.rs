@@ -290,7 +290,7 @@ fn create_control_table(
                 .string(50),
         ],
     )?;
-    let license = license_rtf(settings);
+    let license = license_rtf(settings)?;
     let print_next = rows(data, "Control")
         .iter()
         .find(|row| row[0] == "LicenseAgreementDlg_HK" && row[1] == "Print")
@@ -590,12 +590,12 @@ fn create_launch_condition_table(package: &mut Package, data: &UiData) -> crate:
     insert(package, "LaunchCondition", rows)
 }
 
-fn license_rtf(settings: &Settings) -> String {
-    let content: String = dialog_text(settings)
+fn license_rtf(settings: &Settings) -> crate::Result<String> {
+    let content: String = dialog_text(settings)?
         .chars()
         .map(|character| if character.is_ascii() { character } else { '?' })
         .collect();
-    format!("{{\\rtf1\\ansi\r\n{}\r\n}}", rtf_body(&content))
+    Ok(format!("{{\\rtf1\\ansi\r\n{}\r\n}}", rtf_body(&content)))
 }
 
 #[cfg(test)]
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn license_text_uses_go_msi_rtf_framing() {
-        let rtf = license_rtf(&settings());
+        let rtf = license_rtf(&settings()).unwrap();
         assert!(rtf.starts_with("{\\rtf1\\ansi\r\n"));
         assert!(rtf.ends_with("\r\n}"));
         // The dialog shows the standard licenses the manifest's SPDX
@@ -626,7 +626,7 @@ mod tests {
     /// where the lines end.
     #[test]
     fn license_text_is_filled_in_and_left_for_the_dialog_to_wrap() {
-        let rtf = license_rtf(&settings());
+        let rtf = license_rtf(&settings()).unwrap();
         assert!(rtf.contains("Fixture Author"), "{rtf}");
         assert!(!rtf.contains("<year>"), "an unfilled blank: {rtf}");
         assert!(!rtf.contains("<owner>"), "an unfilled blank: {rtf}");
@@ -638,6 +638,27 @@ mod tests {
         assert!(
             rtf.contains("\\par"),
             "paragraphs must still be split: {rtf}"
+        );
+    }
+
+    /// A package whose manifest declares no license must not reach a
+    /// made-up fallback page: generation fails with an error that says how
+    /// to fix the manifest.
+    #[test]
+    fn license_text_requires_a_declared_license() {
+        let cli = Cli::try_parse_from(["cargo-bundle", "--format", "msi"]).unwrap();
+        let fixture =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unlicensed");
+        let settings = Settings::new(fixture, &cli).unwrap();
+        let error = license_rtf(&settings).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("declares no license"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("license`") && message.contains("license-file`"),
+            "the error must name the manifest keys: {message}"
         );
     }
 
