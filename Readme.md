@@ -262,10 +262,9 @@ The macOS table is spelled `macos`; there is no `osx` alias.
   * `upgrade_code`: the product line's `UpgradeCode` GUID, which Windows
     Installer matches on when it looks for an installed version to upgrade.
     Any UUID spelling is accepted (`with or without braces, hyphens or
-    urn:uuid:`).  When unset the GUID is derived from the package name and
-    authors, so it stays stable across releases as long as those do not
-    change.  Once set it must never change, or new versions install side by
-    side instead of upgrading.
+    urn:uuid:`).  When unset the GUID is derived from the bundle identifier,
+    so it stays stable across releases.  Once set it must never change, or
+    new versions install side by side instead of upgrading.
 * **`[android]`** — `version_code`, `min_sdk`, `target_sdk`, `permissions`,
   `signing_key`.
 * **`[apple_signing]`** — `p12`, `password_env`, `entitlements`,

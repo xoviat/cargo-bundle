@@ -40,7 +40,7 @@ dmg_background = "dmg-background.svg"
 # shows a UAC prompt.  That is sensible for this bundle, which installs no
 # services: a per-user install cannot carry them, so service-bearing
 # packages must keep the default of `elevate = true` (see `examples/suite`).
-# An unset `upgrade_code` derives its GUID from the package name and
-# authors, which keeps it stable across releases while those stay fixed.
+# An unset `upgrade_code` derives its GUID from the bundle identifier, which
+# keeps it stable across releases.
 [package.metadata.bundle.msi]
 elevate = false

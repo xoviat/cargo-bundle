@@ -23,7 +23,7 @@ short_description = "A fixture with a pinned UpgradeCode"
 
 [package.metadata.bundle.executables.upgradecode]
 
-# Pin the UpgradeCode instead of deriving one from the name and authors, so
+# Pin the UpgradeCode instead of deriving one from the bundle identifier, so
 # the package keeps upgrading a product line fixed elsewhere.
 [package.metadata.bundle.msi]
 upgrade_code = "7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E"

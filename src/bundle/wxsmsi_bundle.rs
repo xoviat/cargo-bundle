@@ -88,14 +88,15 @@ fn generate_wxs_file(wxs_path: &Path, settings: &Settings) -> crate::Result<()> 
         .authors_comma_separated()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| product_name.to_string());
-    let name = product_name.to_string() + manufacturer.as_str();
     // An explicitly configured `[package.metadata.bundle.msi] upgrade_code`
-    // pins the UpgradeCode; otherwise derive one that stays stable for the
-    // lifetime of the product.  Keep this in step with the `msi` backend so
-    // both formats agree on the UpgradeCode.
+    // pins the UpgradeCode; otherwise derive one from the bundle identifier
+    // alone, which is required in every manifest.  Keep this in step with
+    // the `msi` backend so both formats agree on the UpgradeCode.
     let upgrade_code = settings
         .msi_upgrade_code()
-        .unwrap_or_else(|| uuid::Uuid::new_v5(&UUID_NAMESPACE, name.as_bytes()))
+        .unwrap_or_else(|| {
+            uuid::Uuid::new_v5(&UUID_NAMESPACE, settings.bundle_identifier().as_bytes())
+        })
         .to_string()
         .to_uppercase();
 
@@ -1328,6 +1329,28 @@ mod tests {
         assert!(
             xml.contains(r#"UpgradeCode="7C9E6679-70C1-4D86-A234-2A0C8B0A4C9E""#),
             "the configured UpgradeCode must be written to the document:\n{xml}"
+        );
+    }
+
+    /// Without a configured `upgrade_code`, the WiX document derives the
+    /// `UpgradeCode` from the bundle identifier alone, matching the `msi`
+    /// backend so both formats upgrade the same product line.
+    #[test]
+    fn wix_document_derives_the_upgrade_code_from_the_bundle_identifier() {
+        let settings = fixture_settings_in("multi-bin");
+        let wxs_path = settings
+            .project_out_directory()
+            .join("bundle/wxsmsi/derived-upgrade-code.wxs");
+        std::fs::create_dir_all(wxs_path.parent().unwrap()).unwrap();
+        generate_wxs_file(&wxs_path, &settings).unwrap();
+        let xml = std::fs::read_to_string(&wxs_path).unwrap();
+
+        let derived = uuid::Uuid::new_v5(&UUID_NAMESPACE, settings.bundle_identifier().as_bytes())
+            .to_string()
+            .to_uppercase();
+        assert!(
+            xml.contains(&format!(r#"UpgradeCode="{derived}""#)),
+            "the derived UpgradeCode must be written to the document:\n{xml}"
         );
     }
 

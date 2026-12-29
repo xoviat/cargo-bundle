@@ -331,20 +331,17 @@ const OLDER_VERSION_ACTION_PROPERTY: &str = "OLDERVERSIONBEINGUPGRADED";
 // `FindRelatedProducts` matches on, so it must stay stable for the lifetime
 // of the product: an explicitly configured `[package.metadata.bundle.msi]
 // upgrade_code` is used verbatim, otherwise the GUID is derived from the
-// bundle identity alone.  The derived seed matches the `wxsmsi` backend so
-// both formats agree on the UpgradeCode.
+// bundle identifier alone.  The bundle identifier is required in every
+// manifest, so a derived UpgradeCode always has a seed; the derived seed
+// matches the `wxsmsi` backend so both formats agree on the UpgradeCode.
 fn generate_upgrade_code(settings: &Settings) -> Uuid {
     if let Some(upgrade_code) = settings.msi_upgrade_code() {
         return upgrade_code;
     }
-    let namespace = Uuid::from_bytes(UUID_NAMESPACE);
-    let product_name = settings.package_name();
-    let manufacturer = settings
-        .authors_comma_separated()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| product_name.to_string());
-    let name = product_name.to_string() + manufacturer.as_str();
-    Uuid::new_v5(&namespace, name.as_bytes())
+    Uuid::new_v5(
+        &Uuid::from_bytes(UUID_NAMESPACE),
+        settings.bundle_identifier().as_bytes(),
+    )
 }
 
 // Whether the bundled binary targets a 64-bit architecture.  This decides
@@ -2401,13 +2398,16 @@ mod tests {
             property(&mut package, "UpgradeCode").expect("UpgradeCode property missing");
 
         // With no `upgrade_code` configured, the GUID is derived from the
-        // bundle name and its authors - the identity that must not change
-        // while the product line is alive.
-        let derived = Uuid::new_v5(&Uuid::from_bytes(UUID_NAMESPACE), b"multibinmultibin");
+        // bundle identifier alone - the identity that must not change while
+        // the product line is alive.
+        let derived = Uuid::new_v5(
+            &Uuid::from_bytes(UUID_NAMESPACE),
+            settings.bundle_identifier().as_bytes(),
+        );
         assert_eq!(
             upgrade_code,
             format!("{{{derived}}}").to_uppercase(),
-            "the UpgradeCode must be derived from the bundle identity"
+            "the UpgradeCode must be derived from the bundle identifier"
         );
 
         // go-msi has one row to reject same/newer versions and one to

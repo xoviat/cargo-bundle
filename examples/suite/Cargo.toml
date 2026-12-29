@@ -184,7 +184,7 @@ depends = ["libssl3"]
 [package.metadata.bundle.msi]
 # The product line's `UpgradeCode`: Windows Installer matches on it when it
 # looks for an installed version to upgrade.  Any UUID spelling is accepted.
-# When unset the GUID is derived from the package name and authors; once set
+# When unset the GUID is derived from the bundle identifier; once set
 # it must never change, or new versions install side by side instead of
 # upgrading.
 upgrade_code = "6f9619ff-8b86-d011-b42d-00c04fc964ff"
